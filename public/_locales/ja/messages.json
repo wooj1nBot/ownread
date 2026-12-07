@@ -1,0 +1,20 @@
+{
+  "extName": {
+    "message": "OwnRead — 自分のAIクレジットでWebを翻訳"
+  },
+  "extDescription": {
+    "message": "Google AI Pro、ChatGPT Pro、Claude Maxの月間APIクレジットでWebページを対訳。1分設定・月額予算上限・仲介サーバーなし。"
+  },
+  "cmdToggleTranslate": {
+    "message": "ページ翻訳のオン／オフを切り替え"
+  },
+  "cmdToggleMode": {
+    "message": "バイリンガル／原文置換モードを切り替え"
+  },
+  "menuTranslateSelection": {
+    "message": "選択したテキストを翻訳 (OwnRead)"
+  },
+  "menuTogglePage": {
+    "message": "このページの翻訳を切り替え (OwnRead)"
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "name": "ownread",
+  "version": "1.0.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "description": "Open-source, zero-server bilingual webpage translator powered by your own Gemini, OpenAI, or Claude API credits.",
+  "scripts": {
+    "dev": "wxt",
+    "dev:firefox": "wxt -b firefox",
+    "build": "wxt build",
+    "build:firefox": "wxt build -b firefox",
+    "zip": "wxt zip",
+    "zip:firefox": "wxt zip -b firefox",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "bench": "tsx benchmarks/run.ts",
+    "bench:judge": "tsx benchmarks/run.ts --judge",
+    "bench:dry": "tsx benchmarks/run.ts --dry-run --judge",
+    "bench:r4": "tsx benchmarks/run-r4.ts --judge",
+    "bench:r4:dry": "tsx benchmarks/run-r4.ts --dry-run --judge",
+    "postinstall": "wxt prepare"
+  },
+  "dependencies": {
+    "idb": "^8.0.4",
+    "lucide-react": "^1.88.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/chrome": "^0.1.33",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@wxt-dev/module-react": "^1.2.2",
+    "fake-indexeddb": "^6.0.0",
+    "happy-dom": "^17.0.0",
+    "tailwindcss": "^4.3.5",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.0",
+    "vitest": "^3.2.0",
+    "wxt": "^0.21.5"
+  }
+}

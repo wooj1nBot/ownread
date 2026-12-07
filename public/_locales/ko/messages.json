@@ -1,0 +1,20 @@
+{
+  "extName": {
+    "message": "OwnRead — 내 AI 구독 크레딧 웹 번역기"
+  },
+  "extDescription": {
+    "message": "Google AI Pro, ChatGPT Pro, Claude Max 구독자 API 크레딧으로 1분 설정 · 요금 폭탄 걱정 없이 웹페이지를 이중 언어로 번역하세요."
+  },
+  "cmdToggleTranslate": {
+    "message": "현재 페이지 번역 켜기/끄기"
+  },
+  "cmdToggleMode": {
+    "message": "이중 언어 / 원문 교체 모드 전환"
+  },
+  "menuTranslateSelection": {
+    "message": "선택한 텍스트 번역 (OwnRead)"
+  },
+  "menuTogglePage": {
+    "message": "이 페이지 번역 켜기/끄기 (OwnRead)"
+  }
+}

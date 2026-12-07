@@ -1,0 +1,15 @@
+node_modules/
+.wxt/
+.output/
+dist/
+*.log
+.DS_Store
+
+# Local secrets & API keys (never commit)
+.env
+.env.*
+!.env.example
+
+# Generated benchmark outputs
+benchmarks/results/*.json
+benchmarks/results/*.md

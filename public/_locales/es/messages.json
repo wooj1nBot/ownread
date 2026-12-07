@@ -1,0 +1,20 @@
+{
+  "extName": {
+    "message": "OwnRead — Traduce la web con tu propia IA"
+  },
+  "extDescription": {
+    "message": "Traduce páginas web en formato bilingüe usando tus créditos API de Google AI Pro, ChatGPT Pro o Claude Max. Configuración en 1 min, límite mensual y cero servidores."
+  },
+  "cmdToggleTranslate": {
+    "message": "Activar/desactivar traducción de página"
+  },
+  "cmdToggleMode": {
+    "message": "Cambiar entre modo Bilingüe y Reemplazar"
+  },
+  "menuTranslateSelection": {
+    "message": "Traducir selección (OwnRead)"
+  },
+  "menuTogglePage": {
+    "message": "Activar/desactivar traducción (OwnRead)"
+  }
+}

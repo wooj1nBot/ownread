@@ -1,0 +1,20 @@
+{
+  "extName": {
+    "message": "OwnRead — 用自有 AI 额度沉浸式翻译网页"
+  },
+  "extDescription": {
+    "message": "直连你的 Google AI Pro、ChatGPT Pro 或 Claude Max 月度 API 额度进行双语网页翻译。1 分钟配置、硬性预算上限、零中转服务器。"
+  },
+  "cmdToggleTranslate": {
+    "message": "开启/关闭当前页面翻译"
+  },
+  "cmdToggleMode": {
+    "message": "切换双语对照 / 替换原文模式"
+  },
+  "menuTranslateSelection": {
+    "message": "翻译选中文本 (OwnRead)"
+  },
+  "menuTogglePage": {
+    "message": "开启/关闭此页翻译 (OwnRead)"
+  }
+}
