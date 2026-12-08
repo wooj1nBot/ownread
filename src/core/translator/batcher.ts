@@ -4,10 +4,11 @@ import {
   DEFAULT_MODELS,
   estimateSavedCostForChars,
   getProviderAdapter,
+  isLocalEndpointUrl,
   resolveModelId,
   type ProviderAdapter,
 } from '../providers';
-import { getActiveApiKey } from '../storage/settings';
+import { getProviderApiKey, isProviderConfigured } from '../storage/settings';
 import {
   ProviderError,
   type BudgetCheckResult,
@@ -24,18 +25,28 @@ import {
   sanitizeTranslatedMarkup,
   stripMarkupTokens,
 } from './inline-markup';
-import { buildPolishSystemPrompt, buildPolishUserPrompt } from './presets';
+import {
+  buildEffectiveStyleInstruction,
+  buildExplainSystemPrompt,
+  buildExplainUserPrompt,
+  buildPolishSystemPrompt,
+  buildPolishUserPrompt,
+  buildSummarySystemPrompt,
+  buildSummaryUserPrompt,
+} from './presets';
 
 const FIRST_BATCH_MAX_ITEMS = 3;
 const MAX_ITEMS_PER_BATCH = 10;
 const MAX_CHARS_PER_BATCH = 3_200;
 const MAX_RETRIES = 3;
+const FALLBACK_PROVIDER_ORDER: ProviderId[] = ['gemini', 'openai', 'anthropic', 'custom'];
 
 export interface BatchTranslateRequest {
   items: TranslationItem[];
   targetLang: TargetLanguage;
   stylePreset: StylePresetId;
   pageTitle?: string;
+  pageDomain?: string;
   priorContext?: ContextPair[];
   /** Use 3-item fast first batch followed by 10-item batches for faster first paint */
   progressive?: boolean;
@@ -48,6 +59,7 @@ export interface BatchTranslateRequest {
 export interface BatchTranslateOutcome {
   results: TranslationResultItem[];
   budget: BudgetCheckResult;
+  fallbackProvider?: ProviderId;
 }
 
 export interface PolishParagraphRequest {
@@ -57,6 +69,7 @@ export interface PolishParagraphRequest {
   targetLang: TargetLanguage;
   stylePreset: StylePresetId;
   pageTitle?: string;
+  pageDomain?: string;
   priorContext?: ContextPair[];
   settings: ExtensionSettings;
   signal?: AbortSignal;
@@ -66,6 +79,116 @@ export interface PolishParagraphOutcome {
   translatedText: string;
   model: string;
   budget: BudgetCheckResult;
+  fallbackProvider?: ProviderId;
+}
+
+export interface ExplainSelectionRequest {
+  text: string;
+  translatedText?: string;
+  targetLang: TargetLanguage;
+  pageTitle?: string;
+  settings: ExtensionSettings;
+  signal?: AbortSignal;
+}
+
+export interface ExplainSelectionOutcome {
+  explanation: string;
+  fromCache: boolean;
+  budget: BudgetCheckResult;
+  fallbackProvider?: ProviderId;
+}
+
+export interface SummarizePageRequest {
+  title?: string;
+  content: string;
+  targetLang: TargetLanguage;
+  settings: ExtensionSettings;
+  signal?: AbortSignal;
+}
+
+export interface SummarizePageOutcome {
+  summary: string;
+  fromCache: boolean;
+  budget: BudgetCheckResult;
+  fallbackProvider?: ProviderId;
+}
+
+interface ProviderExecutionTarget {
+  provider: ProviderId;
+  apiKey: string;
+  model: string;
+  baseUrl?: string;
+}
+
+function isFreeTarget(
+  target: ProviderExecutionTarget,
+  settings: ExtensionSettings,
+): boolean {
+  return (
+    (target.provider === 'gemini' && settings.subscriptionPlan === 'gemini-free') ||
+    (target.provider === 'custom' && isLocalEndpointUrl(target.baseUrl))
+  );
+}
+
+function isFallbackEligibleError(err: unknown): boolean {
+  if (!(err instanceof ProviderError)) return false;
+  return (
+    err.code === 'RATE_LIMITED' ||
+    err.code === 'QUOTA_EXCEEDED' ||
+    err.code === 'NETWORK' ||
+    err.code === 'MODEL_NOT_FOUND'
+  );
+}
+
+function buildProviderTarget(
+  settings: ExtensionSettings,
+  provider: ProviderId,
+  forceQualityTier = false,
+): ProviderExecutionTarget | null {
+  if (!isProviderConfigured(settings, provider)) return null;
+  const apiKey = getProviderApiKey(settings, provider);
+  if (apiKey === null) return null;
+
+  const model =
+    forceQualityTier && provider !== 'custom'
+      ? DEFAULT_MODELS[provider].quality
+      : resolveModelId(
+          provider,
+          settings.qualityTier,
+          settings.customModelOverrides,
+          settings.customEndpoint?.model,
+        );
+
+  return {
+    provider,
+    apiKey,
+    model,
+    baseUrl: provider === 'custom' ? settings.customEndpoint?.baseUrl : undefined,
+  };
+}
+
+export function getExecutionChain(
+  settings: ExtensionSettings,
+  forceQualityTier = false,
+): ProviderExecutionTarget[] {
+  const primary = settings.provider;
+  if (!primary) return [];
+
+  const primaryTarget = buildProviderTarget(settings, primary, forceQualityTier);
+  if (!primaryTarget) return [];
+
+  const chain: ProviderExecutionTarget[] = [primaryTarget];
+  // Privacy guard: local LLM endpoints (Ollama / LM Studio) must never silently
+  // fail over to cloud APIs even when automatic provider fallback is enabled.
+  const isLocalPrimary = primary === 'custom' && isLocalEndpointUrl(primaryTarget.baseUrl);
+  if (settings.enableProviderFallback && !isLocalPrimary) {
+    for (const candidate of FALLBACK_PROVIDER_ORDER) {
+      if (candidate === primary) continue;
+      const target = buildProviderTarget(settings, candidate, forceQualityTier);
+      if (target) chain.push(target);
+    }
+  }
+  return chain;
 }
 
 /**
@@ -150,15 +273,16 @@ export class TranslationPipeline {
       targetLang,
       stylePreset,
       pageTitle,
+      pageDomain,
       priorContext,
       progressive,
       onItemTranslated,
       signal,
     } = req;
-    const provider = settings.provider;
-    const apiKey = getActiveApiKey(settings);
 
-    if (!provider || !apiKey) {
+    const chain = getExecutionChain(settings);
+    const primaryTarget = chain[0];
+    if (!primaryTarget) {
       throw new ProviderError(
         'NO_PROVIDER',
         'No AI provider or API key is configured. Please finish the 1-minute setup first.',
@@ -170,19 +294,24 @@ export class TranslationPipeline {
       return { results: [], budget };
     }
 
-    const model = resolveModelId(provider, settings.qualityTier, settings.customModelOverrides);
+    const effectiveStyleInstruction = buildEffectiveStyleInstruction(
+      settings.customStyleInstruction,
+      settings.glossary,
+      pageDomain,
+    );
 
-    // 1. Lookup cache using concrete modelId so custom model overrides never collide
+    // 1. Lookup cache using concrete modelId + active glossary instruction (+ custom baseUrl)
     const cacheKeys = await Promise.all(
       items.map((item) =>
         buildCacheKey({
           text: item.text,
           targetLang,
           stylePreset,
-          customStyleInstruction: settings.customStyleInstruction,
-          provider,
+          customStyleInstruction: effectiveStyleInstruction,
+          provider: primaryTarget.provider,
           modelTier: settings.qualityTier,
-          modelId: model,
+          modelId: primaryTarget.model,
+          baseUrl: primaryTarget.baseUrl,
         }),
       ),
     );
@@ -216,10 +345,9 @@ export class TranslationPipeline {
     }
 
     if (resultsMap.size > 0) {
-      const savedUsd =
-        settings.subscriptionPlan === 'gemini-free'
-          ? 0
-          : estimateSavedCostForChars(cachedChars, provider, settings.qualityTier);
+      const savedUsd = isFreeTarget(primaryTarget, settings)
+        ? 0
+        : estimateSavedCostForChars(cachedChars, primaryTarget.provider, settings.qualityTier);
       await this.budgetGuard.recordCacheHits({
         hitCount: resultsMap.size,
         estimatedSavedUsd: savedUsd,
@@ -236,14 +364,8 @@ export class TranslationPipeline {
       };
     }
 
-    // 2. Enforce monthly budget cap BEFORE calling paid API
-    const preBudget = await this.budgetGuard.check(settings);
-    if (!preBudget.allowed) {
-      throw new ProviderError(
-        'BUDGET_EXCEEDED',
-        `Monthly budget limit ($${preBudget.limitUsd.toFixed(2)}) reached.`,
-      );
-    }
+    // 2. Enforce monthly budget cap BEFORE calling paid API (free local/Gemini Free targets bypass cap)
+    const preBudget = await this.ensureTargetBudget(primaryTarget, settings);
 
     // 3. In-flight deduplication: translate each unique text only once, fan out to duplicates
     const uniqueItems: TranslationItem[] = [];
@@ -263,7 +385,6 @@ export class TranslationPipeline {
     }
 
     // 4. Chunk unique items (progressive 3 -> 10 when enabled)
-    const adapter = this.adapterResolver(provider);
     const chunks = chunkTranslationItems(
       uniqueItems,
       MAX_ITEMS_PER_BATCH,
@@ -271,10 +392,12 @@ export class TranslationPipeline {
       progressive ? FIRST_BATCH_MAX_ITEMS : undefined,
     );
     let latestBudget = preBudget;
+    let usedFallbackProvider: ProviderId | undefined;
 
-    // Sequential when propagating sliding context across multiple internal chunks OR on free tier
     const maxParallel =
-      settings.subscriptionPlan === 'gemini-free' || chunks.length > 1
+      settings.subscriptionPlan === 'gemini-free' ||
+      primaryTarget.provider === 'custom' ||
+      chunks.length > 1
         ? 1
         : this.adaptiveConcurrency;
 
@@ -304,53 +427,54 @@ export class TranslationPipeline {
         const chunk = chunks[cursor++];
         if (!chunk) break;
 
-        const midBudget = await this.budgetGuard.check(settings);
-        if (!midBudget.allowed) {
-          throw new ProviderError(
-            'BUDGET_EXCEEDED',
-            `Monthly budget limit ($${midBudget.limitUsd.toFixed(2)}) reached.`,
-          );
-        }
+        await this.ensureTargetBudget(primaryTarget, settings);
 
         const chunkById = new Map(chunk.map((c) => [c.id, c]));
+        const streamedCleanMap = new Map<string, string>();
 
-        const translatedMap = await this.translateChunkWithRetry({
-          adapter,
-          apiKey,
-          model,
-          chunk,
-          targetLang,
-          stylePreset,
-          pageTitle,
-          priorContext: rollingContext,
-          settings,
-          signal,
-          onPartialItem: onItemTranslated
-            ? (id, rawTranslated) => {
-                const srcItem = chunkById.get(id);
-                if (!srcItem) return;
-                const san = sanitizeTranslatedMarkup(srcItem.text, rawTranslated);
-                // Stream immediately if clean; defective items wait for surgical auto-repair
-                if (
-                  san.sanitizedOk &&
-                  !hasForeignScriptLeak(srcItem.text, san.sanitizedText, targetLang)
-                ) {
-                  emitForRepresentative(id, san.sanitizedText);
+        const { translations: translatedMap, providerUsed, defectiveIds } =
+          await this.translateChunkWithFallback({
+            chain,
+            chunk,
+            targetLang,
+            stylePreset,
+            effectiveStyleInstruction,
+            pageTitle,
+            priorContext: rollingContext,
+            settings,
+            signal,
+            onPartialItem: onItemTranslated
+              ? (id, rawTranslated) => {
+                  const srcItem = chunkById.get(id);
+                  if (!srcItem) return;
+                  const san = sanitizeTranslatedMarkup(srcItem.text, rawTranslated);
+                  if (
+                    san.sanitizedOk &&
+                    !hasForeignScriptLeak(srcItem.text, san.sanitizedText, targetLang)
+                  ) {
+                    streamedCleanMap.set(id, san.sanitizedText);
+                    emitForRepresentative(id, san.sanitizedText);
+                  }
                 }
-              }
-            : undefined,
-          onBudgetUpdated: (b) => {
-            latestBudget = b;
-          },
-        });
+              : undefined,
+            onBudgetUpdated: (b) => {
+              latestBudget = b;
+            },
+          });
+
+        if (providerUsed !== primaryTarget.provider) {
+          usedFallbackProvider = providerUsed;
+        }
 
         const toCache: Array<{ key: string; translatedText: string }> = [];
         for (const rep of chunk) {
           const translatedText = translatedMap[rep.id];
           if (translatedText !== undefined) {
-            emitForRepresentative(rep.id, translatedText);
+            if (streamedCleanMap.get(rep.id) !== translatedText) {
+              emitForRepresentative(rep.id, translatedText);
+            }
             const key = repIdToKey.get(rep.id);
-            if (key) {
+            if (key && providerUsed === primaryTarget.provider && !defectiveIds.has(rep.id)) {
               toCache.push({ key, translatedText });
             }
           }
@@ -359,7 +483,6 @@ export class TranslationPipeline {
           await this.cache.setMany(toCache);
         }
 
-        // Advance rolling read-only sliding context (last 2 clean pairs, tags stripped)
         const nextTail = chunk
           .slice(-2)
           .map((rep) => ({
@@ -384,6 +507,7 @@ export class TranslationPipeline {
     return {
       results: orderedResults,
       budget: latestBudget,
+      fallbackProvider: usedFallbackProvider,
     };
   }
 
@@ -399,106 +523,453 @@ export class TranslationPipeline {
       targetLang,
       stylePreset,
       pageTitle,
+      pageDomain,
       priorContext,
       settings,
       signal,
     } = req;
-    const provider = settings.provider;
-    const apiKey = getActiveApiKey(settings);
 
-    if (!provider || !apiKey) {
+    const qualityChain = getExecutionChain(settings, true);
+    const primaryActive = getExecutionChain(settings, false)[0];
+    if (qualityChain.length === 0 || !primaryActive) {
       throw new ProviderError(
         'NO_PROVIDER',
         'No AI provider or API key is configured. Please finish the 1-minute setup first.',
       );
     }
 
-    const preBudget = await this.budgetGuard.check(settings);
-    if (!preBudget.allowed) {
+    await this.ensureTargetBudget(qualityChain[0]!, settings);
+
+    const effectiveStyleInstruction = buildEffectiveStyleInstruction(
+      settings.customStyleInstruction,
+      settings.glossary,
+      pageDomain,
+    );
+
+    let lastErr: unknown;
+    for (let idx = 0; idx < qualityChain.length; idx++) {
+      const target = qualityChain[idx]!;
+      if (idx > 0) {
+        await this.ensureTargetBudget(target, settings);
+      }
+      const adapter = this.adapterResolver(target.provider);
+      try {
+        const res = await this.executeSingleCallWithRetry(
+          () =>
+            adapter.translateBatch({
+              apiKey: target.apiKey,
+              model: target.model,
+              baseUrl: target.baseUrl,
+              items: [{ id: blockId, text: sourceText }],
+              targetLang,
+              stylePreset,
+              customStyleInstruction: effectiveStyleInstruction,
+              systemPromptOverride: buildPolishSystemPrompt(
+                targetLang,
+                stylePreset,
+                effectiveStyleInstruction,
+              ),
+              userPromptOverride: buildPolishUserPrompt({
+                id: blockId,
+                sourceText,
+                draftText,
+                pageTitle,
+                priorContext,
+              }),
+              signal,
+            }),
+          idx < qualityChain.length - 1 ? 0 : 1,
+          signal,
+        );
+
+        const { budget } = await this.budgetGuard.recordUsage({
+          provider: target.provider,
+          modelId: res.model,
+          usage: res.usage,
+          settings,
+        });
+
+        const rawPolished = res.translations[blockId] ?? draftText;
+        const sanitized = sanitizeTranslatedMarkup(sourceText, rawPolished);
+        const finalText = sanitized.sanitizedOk ? sanitized.sanitizedText : draftText;
+
+        if (target.provider === primaryActive.provider && sanitized.sanitizedOk) {
+          const cacheKey = await buildCacheKey({
+            text: sourceText,
+            targetLang,
+            stylePreset,
+            customStyleInstruction: effectiveStyleInstruction,
+            provider: primaryActive.provider,
+            modelTier: settings.qualityTier,
+            modelId: primaryActive.model,
+            baseUrl: primaryActive.baseUrl,
+          });
+          await this.cache.setMany([{ key: cacheKey, translatedText: finalText }]);
+        }
+
+        return {
+          translatedText: finalText,
+          model: res.model,
+          budget,
+          fallbackProvider:
+            target.provider !== primaryActive.provider ? target.provider : undefined,
+        };
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') throw err;
+        lastErr = err;
+        if (idx < qualityChain.length - 1 && isFallbackEligibleError(err)) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw lastErr;
+  }
+
+  /**
+   * 1-Click Selection Explainer: provides a concise nuance, idiom, and jargon breakdown
+   * for a highlighted phrase, cached locally under a dedicated explain namespace.
+   */
+  async explainSelection(req: ExplainSelectionRequest): Promise<ExplainSelectionOutcome> {
+    const { text, translatedText, targetLang, pageTitle, settings, signal } = req;
+    const cleanText = text.trim();
+    if (!cleanText) {
+      throw new ProviderError('UNKNOWN', 'Empty text for explanation.');
+    }
+
+    const chain = getExecutionChain(settings);
+    const primary = chain[0];
+
+    if (!primary) {
       throw new ProviderError(
-        'BUDGET_EXCEEDED',
-        `Monthly budget limit ($${preBudget.limitUsd.toFixed(2)}) reached.`,
+        'NO_PROVIDER',
+        'No AI provider or API key is configured. Please finish the 1-minute setup first.',
       );
     }
 
-    // Always use the provider's Quality tier model for 1-click polish
-    const qualityModel = DEFAULT_MODELS[provider].quality;
-    const activeModel = resolveModelId(provider, settings.qualityTier, settings.customModelOverrides);
-    const adapter = this.adapterResolver(provider);
-
-    const res = await adapter.translateBatch({
-      apiKey,
-      model: qualityModel,
-      items: [{ id: blockId, text: sourceText }],
-      targetLang,
-      stylePreset,
-      customStyleInstruction: settings.customStyleInstruction,
-      systemPromptOverride: buildPolishSystemPrompt(
-        targetLang,
-        stylePreset,
-        settings.customStyleInstruction,
-      ),
-      userPromptOverride: buildPolishUserPrompt({
-        id: blockId,
-        sourceText,
-        draftText,
-        pageTitle,
-        priorContext,
-      }),
-      signal,
-    });
-
-    const { budget } = await this.budgetGuard.recordUsage({
-      provider,
-      modelId: res.model,
-      usage: res.usage,
-      settings,
-    });
-
-    const rawPolished = res.translations[blockId] ?? draftText;
-    const sanitized = sanitizeTranslatedMarkup(sourceText, rawPolished);
-    const finalText = sanitized.sanitizedOk ? sanitized.sanitizedText : draftText;
-
-    // Persist polished result into active cache slot so revisits keep the refined prose
+    const cleanTitle = (pageTitle ?? '').trim().slice(0, 140);
     const cacheKey = await buildCacheKey({
-      text: sourceText,
+      text: cleanText,
       targetLang,
-      stylePreset,
-      customStyleInstruction: settings.customStyleInstruction,
-      provider,
+      stylePreset: 'natural',
+      customStyleInstruction: `__ownread_explain_v1__:${cleanTitle}`,
+      provider: primary.provider,
       modelTier: settings.qualityTier,
-      modelId: activeModel,
+      modelId: primary.model,
+      baseUrl: primary.baseUrl,
     });
-    await this.cache.setMany([{ key: cacheKey, translatedText: finalText }]);
 
-    return {
-      translatedText: finalText,
-      model: res.model,
-      budget,
-    };
+    const cachedHits = await this.cache.getMany([cacheKey]);
+    const hit = cachedHits.get(cacheKey);
+    if (hit !== undefined) {
+      const savedUsd = isFreeTarget(primary, settings)
+        ? 0
+        : estimateSavedCostForChars(cleanText.length, primary.provider, settings.qualityTier);
+      await this.budgetGuard.recordCacheHits({
+        hitCount: 1,
+        estimatedSavedUsd: savedUsd,
+        settings,
+      });
+      const budget = await this.budgetGuard.check(settings);
+      return { explanation: hit, fromCache: true, budget };
+    }
+
+    await this.ensureTargetBudget(primary, settings);
+
+    let lastErr: unknown;
+    for (let idx = 0; idx < chain.length; idx++) {
+      const target = chain[idx]!;
+      if (idx > 0) {
+        await this.ensureTargetBudget(target, settings);
+      }
+      const adapter = this.adapterResolver(target.provider);
+      try {
+        const res = await this.executeSingleCallWithRetry(
+          () =>
+            adapter.translateBatch({
+              apiKey: target.apiKey,
+              model: target.model,
+              baseUrl: target.baseUrl,
+              items: [{ id: 'exp', text: cleanText }],
+              targetLang,
+              stylePreset: 'natural',
+              systemPromptOverride: buildExplainSystemPrompt(targetLang),
+              userPromptOverride: buildExplainUserPrompt({
+                text: cleanText,
+                translatedText,
+                pageTitle: cleanTitle,
+              }),
+              signal,
+            }),
+          idx < chain.length - 1 ? 0 : 1,
+          signal,
+        );
+
+        const { budget } = await this.budgetGuard.recordUsage({
+          provider: target.provider,
+          modelId: res.model,
+          usage: res.usage,
+          settings,
+        });
+
+        const explanation = (res.translations.exp ?? '').trim();
+        if (!explanation) {
+          throw new ProviderError('PARSE_ERROR', 'Model returned an empty explanation.');
+        }
+
+        if (target.provider === primary.provider) {
+          await this.cache.setMany([{ key: cacheKey, translatedText: explanation }]);
+        }
+        return {
+          explanation,
+          fromCache: false,
+          budget,
+          fallbackProvider: target.provider !== primary.provider ? target.provider : undefined,
+        };
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') throw err;
+        lastErr = err;
+        if (idx < chain.length - 1 && isFallbackEligibleError(err)) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw lastErr;
   }
 
-  private async translateChunkWithRetry(params: {
-    adapter: ProviderAdapter;
-    apiKey: string;
-    model: string;
+  /**
+   * 1-Click Webpage TL;DR Summarizer: condenses the page's main body into a 1-line overview
+   * + 3–5 bullet takeaways in the user's target language, cached locally for instant reopen.
+   */
+  async summarizePage(req: SummarizePageRequest): Promise<SummarizePageOutcome> {
+    const { title, content, targetLang, settings, signal } = req;
+    const chain = getExecutionChain(settings);
+    const primary = chain[0];
+
+    if (!primary) {
+      throw new ProviderError(
+        'NO_PROVIDER',
+        'No AI provider or API key is configured. Please finish the 1-minute setup first.',
+      );
+    }
+
+    const cleanContent = content.trim().slice(0, 10_000);
+    if (cleanContent.length < 40) {
+      throw new ProviderError('UNKNOWN', 'SUMMARY_TOO_SHORT');
+    }
+
+    const cacheKey = await buildCacheKey({
+      text: `${title ?? ''}\n${cleanContent}`,
+      targetLang,
+      stylePreset: 'concise',
+      customStyleInstruction: '__ownread_summary_v1__',
+      provider: primary.provider,
+      modelTier: settings.qualityTier,
+      modelId: primary.model,
+      baseUrl: primary.baseUrl,
+    });
+
+    const cachedHits = await this.cache.getMany([cacheKey]);
+    const hit = cachedHits.get(cacheKey);
+    if (hit !== undefined) {
+      const savedUsd = isFreeTarget(primary, settings)
+        ? 0
+        : estimateSavedCostForChars(cleanContent.length, primary.provider, settings.qualityTier);
+      await this.budgetGuard.recordCacheHits({
+        hitCount: 1,
+        estimatedSavedUsd: savedUsd,
+        settings,
+      });
+      const budget = await this.budgetGuard.check(settings);
+      return { summary: hit, fromCache: true, budget };
+    }
+
+    await this.ensureTargetBudget(primary, settings);
+
+    let lastErr: unknown;
+    for (let idx = 0; idx < chain.length; idx++) {
+      const target = chain[idx]!;
+      if (idx > 0) {
+        await this.ensureTargetBudget(target, settings);
+      }
+      const adapter = this.adapterResolver(target.provider);
+      try {
+        const res = await this.executeSingleCallWithRetry(
+          () =>
+            adapter.translateBatch({
+              apiKey: target.apiKey,
+              model: target.model,
+              baseUrl: target.baseUrl,
+              items: [{ id: 'sum', text: cleanContent }],
+              targetLang,
+              stylePreset: 'concise',
+              systemPromptOverride: buildSummarySystemPrompt(targetLang),
+              userPromptOverride: buildSummaryUserPrompt({ title, content: cleanContent }),
+              signal,
+            }),
+          idx < chain.length - 1 ? 0 : 1,
+          signal,
+        );
+
+        const { budget } = await this.budgetGuard.recordUsage({
+          provider: target.provider,
+          modelId: res.model,
+          usage: res.usage,
+          settings,
+        });
+
+        const summary = (res.translations.sum ?? '').trim();
+        if (!summary) {
+          throw new ProviderError('PARSE_ERROR', 'Model returned an empty summary.');
+        }
+
+        if (target.provider === primary.provider) {
+          await this.cache.setMany([{ key: cacheKey, translatedText: summary }]);
+        }
+        return {
+          summary,
+          fromCache: false,
+          budget,
+          fallbackProvider: target.provider !== primary.provider ? target.provider : undefined,
+        };
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') throw err;
+        lastErr = err;
+        if (idx < chain.length - 1 && isFallbackEligibleError(err)) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw lastErr;
+  }
+
+  private async ensureTargetBudget(
+    target: ProviderExecutionTarget,
+    settings: ExtensionSettings,
+  ): Promise<BudgetCheckResult> {
+    const budget = await this.budgetGuard.check(settings);
+    if (!isFreeTarget(target, settings) && !budget.allowed) {
+      throw new ProviderError(
+        'BUDGET_EXCEEDED',
+        `Monthly budget limit ($${budget.limitUsd.toFixed(2)}) reached.`,
+      );
+    }
+    return budget;
+  }
+
+  private async executeSingleCallWithRetry<T>(
+    run: () => Promise<T>,
+    maxRetries: number,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        return await run();
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') throw err;
+        lastErr = err;
+        if (attempt < maxRetries && err instanceof ProviderError) {
+          if (err.code === 'RATE_LIMITED') {
+            await sleep(Math.min(err.retryAfterMs ?? 2_000, 10_000), signal);
+            continue;
+          }
+          if (err.code === 'NETWORK') {
+            await sleep(1_200 * (attempt + 1), signal);
+            continue;
+          }
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
+  }
+
+  private async translateChunkWithFallback(params: {
+    chain: ProviderExecutionTarget[];
     chunk: TranslationItem[];
     targetLang: TargetLanguage;
     stylePreset: StylePresetId;
+    effectiveStyleInstruction: string;
     pageTitle?: string;
     priorContext?: ContextPair[];
     settings: ExtensionSettings;
     signal?: AbortSignal;
     onPartialItem?: (id: string, translatedText: string) => void;
     onBudgetUpdated: (budget: BudgetCheckResult) => void;
-  }): Promise<Record<string, string>> {
+  }): Promise<{
+    translations: Record<string, string>;
+    providerUsed: ProviderId;
+    defectiveIds: Set<string>;
+  }> {
+    let lastError: unknown;
+
+    for (let idx = 0; idx < params.chain.length; idx++) {
+      const target = params.chain[idx]!;
+      if (idx > 0) {
+        await this.ensureTargetBudget(target, params.settings);
+      }
+      const adapter = this.adapterResolver(target.provider);
+      // When a fallback backup provider is available, fail over faster on 429 instead of sleeping 3 times
+      const maxRetriesForTarget = idx < params.chain.length - 1 ? 1 : MAX_RETRIES;
+
+      try {
+        const { translations, defectiveIds } = await this.translateChunkWithRetry({
+          adapter,
+          target,
+          chunk: params.chunk,
+          targetLang: params.targetLang,
+          stylePreset: params.stylePreset,
+          effectiveStyleInstruction: params.effectiveStyleInstruction,
+          pageTitle: params.pageTitle,
+          priorContext: params.priorContext,
+          settings: params.settings,
+          signal: params.signal,
+          maxRetries: maxRetriesForTarget,
+          onPartialItem: params.onPartialItem,
+          onBudgetUpdated: params.onBudgetUpdated,
+        });
+        return { translations, providerUsed: target.provider, defectiveIds };
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') throw err;
+        lastError = err;
+        if (idx < params.chain.length - 1 && isFallbackEligibleError(err)) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw lastError;
+  }
+
+  private async translateChunkWithRetry(params: {
+    adapter: ProviderAdapter;
+    target: ProviderExecutionTarget;
+    chunk: TranslationItem[];
+    targetLang: TargetLanguage;
+    stylePreset: StylePresetId;
+    effectiveStyleInstruction: string;
+    pageTitle?: string;
+    priorContext?: ContextPair[];
+    settings: ExtensionSettings;
+    signal?: AbortSignal;
+    maxRetries?: number;
+    onPartialItem?: (id: string, translatedText: string) => void;
+    onBudgetUpdated: (budget: BudgetCheckResult) => void;
+  }): Promise<{ translations: Record<string, string>; defectiveIds: Set<string> }> {
     const {
       adapter,
-      apiKey,
-      model,
+      target,
       chunk,
       targetLang,
       stylePreset,
+      effectiveStyleInstruction,
       pageTitle,
       priorContext,
       settings,
@@ -506,18 +977,21 @@ export class TranslationPipeline {
       onPartialItem,
       onBudgetUpdated,
     } = params;
+    const { apiKey, model, baseUrl } = target;
+    const retryLimit = params.maxRetries ?? MAX_RETRIES;
 
     let lastError: unknown;
 
-    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    for (let attempt = 0; attempt <= retryLimit; attempt++) {
       try {
         const res = await adapter.translateBatch({
           apiKey,
           model,
+          baseUrl,
           items: chunk,
           targetLang,
           stylePreset,
-          customStyleInstruction: settings.customStyleInstruction,
+          customStyleInstruction: effectiveStyleInstruction,
           pageTitle,
           priorContext,
           onPartialItem,
@@ -536,14 +1010,15 @@ export class TranslationPipeline {
           this.adaptiveConcurrency = Math.min(3, this.adaptiveConcurrency + 1);
         }
 
-        // Apply 0-cost client tag sanitizer & detect genuinely defective items (missing tags / script leaks / omissions)
         const sanitizedMap: Record<string, string> = {};
         const defectiveItems: TranslationItem[] = [];
+        const stillDefectiveIds = new Set<string>();
 
         for (const item of chunk) {
           const rawOut = res.translations[item.id];
           if (rawOut === undefined || rawOut.trim().length === 0) {
             defectiveItems.push(item);
+            stillDefectiveIds.add(item.id);
             continue;
           }
           const san = sanitizeTranslatedMarkup(item.text, rawOut);
@@ -551,21 +1026,31 @@ export class TranslationPipeline {
 
           if (!san.sanitizedOk || hasForeignScriptLeak(item.text, san.sanitizedText, targetLang)) {
             defectiveItems.push(item);
+            stillDefectiveIds.add(item.id);
           }
         }
 
-        // Surgical single-item repair ONLY for omitted items, dropped required tags, or foreign script leaks
         if (defectiveItems.length > 0) {
           for (const single of defectiveItems) {
+            if (signal?.aborted) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
+            if (!isFreeTarget(target, settings)) {
+              const repairBudget = await this.budgetGuard.check(settings);
+              if (!repairBudget.allowed) {
+                break;
+              }
+            }
             try {
               const singleRes = await adapter.translateBatch({
                 apiKey,
                 model,
+                baseUrl,
                 items: [single],
                 targetLang,
                 stylePreset,
                 customStyleInstruction: [
-                  settings.customStyleInstruction?.trim(),
+                  effectiveStyleInstruction,
                   'CRITICAL: Preserve EVERY exact <tN>/</tN>/<cN/> inline tag from the input and output pure target-language script with zero foreign character glitches.',
                 ]
                   .filter(Boolean)
@@ -584,15 +1069,24 @@ export class TranslationPipeline {
               const repairedRaw = singleRes.translations[single.id];
               if (repairedRaw !== undefined && repairedRaw.trim().length > 0) {
                 const repairedSan = sanitizeTranslatedMarkup(single.text, repairedRaw);
-                sanitizedMap[single.id] = repairedSan.sanitizedText;
+                const repairedClean =
+                  repairedSan.sanitizedOk &&
+                  !hasForeignScriptLeak(single.text, repairedSan.sanitizedText, targetLang);
+                if (repairedClean) {
+                  sanitizedMap[single.id] = repairedSan.sanitizedText;
+                  stillDefectiveIds.delete(single.id);
+                } else if (!sanitizedMap[single.id]) {
+                  sanitizedMap[single.id] = repairedSan.sanitizedText;
+                }
               }
-            } catch {
+            } catch (repairErr) {
+              if ((repairErr as Error).name === 'AbortError') throw repairErr;
               // Keep best-effort sanitized translation if repair call fails
             }
           }
         }
 
-        return sanitizedMap;
+        return { translations: sanitizedMap, defectiveIds: stillDefectiveIds };
       } catch (err) {
         if ((err as Error).name === 'AbortError') throw err;
         lastError = err;
@@ -600,7 +1094,7 @@ export class TranslationPipeline {
         if (err instanceof ProviderError) {
           if (err.code === 'RATE_LIMITED') {
             this.adaptiveConcurrency = 1;
-            if (attempt < MAX_RETRIES) {
+            if (attempt < retryLimit) {
               const backoff = (err.retryAfterMs ?? 2_000) * Math.pow(1.6, attempt);
               await sleep(Math.min(backoff, 20_000), signal);
               continue;
@@ -611,12 +1105,20 @@ export class TranslationPipeline {
               ...params,
               chunk: chunk.slice(0, mid),
             });
+            if (signal?.aborted) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
+            await this.ensureTargetBudget(target, settings);
             const right = await this.translateChunkWithRetry({
               ...params,
               chunk: chunk.slice(mid),
             });
-            return { ...left, ...right };
-          } else if (err.code === 'NETWORK' && attempt < 2) {
+            const mergedDefects = new Set<string>([...left.defectiveIds, ...right.defectiveIds]);
+            return {
+              translations: { ...left.translations, ...right.translations },
+              defectiveIds: mergedDefects,
+            };
+          } else if (err.code === 'NETWORK' && attempt < Math.min(2, retryLimit)) {
             await sleep(1_200 * (attempt + 1), signal);
             continue;
           } else {

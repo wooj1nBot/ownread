@@ -181,15 +181,27 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   subscriptionPlan: null,
   qualityTier: 'fast',
   customModelOverrides: {},
+  customEndpoint: {
+    baseUrl: 'http://localhost:11434/v1',
+    model: '',
+    apiKey: '',
+    label: 'Ollama / Custom',
+  },
+  enableProviderFallback: true,
   targetLang: 'ko',
   displayMode: 'bilingual',
   stylePreset: 'natural',
   customStyleInstruction: '',
+  glossary: [],
   monthlyBudgetUsd: 8,
   budgetHardStop: true,
   budgetResetDay: 1,
   readerFocusMode: true,
+  ttsEngine: 'auto',
   enableGlobalSelectionPopup: false,
+  enableHoverTranslate: false,
+  enableInputTranslate: false,
+  inputTranslateTargetLang: 'en',
   autoTranslateDomains: [],
   onboardingCompleted: false,
   uiLang: 'ko',
@@ -203,7 +215,8 @@ export function detectDefaultUiLang(rawLocale?: string): UiLanguage {
       (typeof navigator !== 'undefined' ? navigator.language : 'en')
     )
       .trim()
-      .toLowerCase();
+      .toLowerCase()
+      .replace(/_/g, '-');
 
     if (raw.startsWith('ko')) return 'ko';
     if (raw.startsWith('ja')) return 'ja';
@@ -235,7 +248,8 @@ export function detectDefaultTargetLang(rawLocale?: string): TargetLanguage {
       (typeof navigator !== 'undefined' ? navigator.language : 'en')
     )
       .trim()
-      .toLowerCase();
+      .toLowerCase()
+      .replace(/_/g, '-');
 
     if (raw.startsWith('ko')) return 'ko';
     if (raw.startsWith('ja')) return 'ja';
@@ -281,36 +295,85 @@ export async function getSettings(): Promise<ExtensionSettings> {
       ...DEFAULT_SETTINGS.customModelOverrides,
       ...(raw?.customModelOverrides ?? {}),
     },
+    customEndpoint: {
+      ...DEFAULT_SETTINGS.customEndpoint,
+      ...(raw?.customEndpoint ?? {}),
+    },
+    glossary: Array.isArray(raw?.glossary) ? raw.glossary : [],
     autoTranslateDomains: Array.isArray(raw?.autoTranslateDomains)
       ? raw.autoTranslateDomains
       : [],
   };
 }
 
+let settingsWriteQueue: Promise<unknown> = Promise.resolve();
+
 export async function saveSettings(
   patch: Partial<ExtensionSettings>,
 ): Promise<ExtensionSettings> {
-  const current = await getSettings();
-  const next: ExtensionSettings = {
-    ...current,
-    ...patch,
-    apiKeys: {
+  const run = async (): Promise<ExtensionSettings> => {
+    const current = await getSettings();
+    const mergedKeys: Partial<Record<ProviderId, string>> = {
       ...current.apiKeys,
       ...(patch.apiKeys ?? {}),
-    },
-    customModelOverrides: {
-      ...current.customModelOverrides,
-      ...(patch.customModelOverrides ?? {}),
-    },
+    };
+    for (const [k, v] of Object.entries(mergedKeys)) {
+      if (typeof v !== 'string' || !v.trim()) {
+        delete mergedKeys[k as ProviderId];
+      }
+    }
+
+    const next: ExtensionSettings = {
+      ...current,
+      ...patch,
+      apiKeys: mergedKeys,
+      customModelOverrides: {
+        ...current.customModelOverrides,
+        ...(patch.customModelOverrides ?? {}),
+      },
+      customEndpoint: {
+        ...current.customEndpoint,
+        ...(patch.customEndpoint ?? {}),
+      },
+    };
+    await chrome.storage.local.set({ [SETTINGS_STORAGE_KEY]: next });
+    return next;
   };
-  await chrome.storage.local.set({ [SETTINGS_STORAGE_KEY]: next });
-  return next;
+
+  const nextOp = settingsWriteQueue.then(run, run);
+  settingsWriteQueue = nextOp.catch(() => undefined);
+  return nextOp;
+}
+
+export function isProviderConfigured(
+  settings: ExtensionSettings,
+  provider: ProviderId | null,
+): boolean {
+  if (!provider) return false;
+  if (provider === 'custom') {
+    return Boolean(
+      settings.customEndpoint?.baseUrl?.trim() && settings.customEndpoint?.model?.trim(),
+    );
+  }
+  return Boolean(settings.apiKeys[provider]?.trim());
+}
+
+export function getProviderApiKey(
+  settings: ExtensionSettings,
+  provider: ProviderId,
+): string | null {
+  if (provider === 'custom') {
+    if (!isProviderConfigured(settings, 'custom')) return null;
+    // Empty string is valid for local unauthenticated servers (Ollama / LM Studio)
+    return settings.customEndpoint.apiKey?.trim() ?? '';
+  }
+  const key = settings.apiKeys[provider]?.trim();
+  return key || null;
 }
 
 export function getActiveApiKey(settings: ExtensionSettings): string | null {
   if (!settings.provider) return null;
-  const key = settings.apiKeys[settings.provider]?.trim();
-  return key || null;
+  return getProviderApiKey(settings, settings.provider);
 }
 
 export function getPlanGuide(planId: SubscriptionPlanId | null): SubscriptionPlanGuide | undefined {

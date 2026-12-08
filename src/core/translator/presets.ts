@@ -1,5 +1,6 @@
 import type {
   ContextPair,
+  GlossaryEntry,
   StylePresetId,
   TargetLanguage,
   TranslationItem,
@@ -192,6 +193,101 @@ export function getTargetLanguagePromptName(lang: TargetLanguage): string {
   return TARGET_LANGUAGES.find((l) => l.code === lang)?.promptName ?? 'Korean';
 }
 
+export function normalizeHost(raw?: string): string {
+  return (raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/[/?#].*$/, '')
+    .replace(/:\d+$/, '')
+    .replace(/^\*\./, '')
+    .replace(/^www\./, '')
+    .replace(/^\.+|\.+$/g, '');
+}
+
+/**
+ * Resolves global + domain-scoped glossary terms for the active webpage.
+ * Domain-specific rules override global entries with the same source term (with more
+ * specific subdomains winning over parent domains), and results are sorted deterministically
+ * by code point so Prompt Caching stays hot across all OS locales.
+ */
+export function resolveActiveGlossary(
+  glossary: GlossaryEntry[] | undefined,
+  pageDomain?: string,
+): GlossaryEntry[] {
+  if (!glossary || glossary.length === 0) return [];
+  const host = normalizeHost(pageDomain);
+
+  const bySource = new Map<string, GlossaryEntry>();
+
+  // Pass 1: global entries
+  for (const entry of glossary) {
+    const src = entry.source.trim();
+    const tgt = entry.target.trim();
+    if (!src || !tgt) continue;
+    if (!normalizeHost(entry.domain)) {
+      bySource.set(src.toLowerCase(), { ...entry, source: src, target: tgt });
+    }
+  }
+
+  // Pass 2: domain-scoped entries sorted by domain length ascending so more specific
+  // subdomains (e.g. docs.react.dev) always override parent domains (e.g. react.dev).
+  if (host) {
+    const matchingDomainEntries: Array<{ entry: GlossaryEntry; src: string; tgt: string; domain: string }> = [];
+    for (const entry of glossary) {
+      const src = entry.source.trim();
+      const tgt = entry.target.trim();
+      const entryDomain = normalizeHost(entry.domain);
+      if (!src || !tgt || !entryDomain) continue;
+      if (host === entryDomain || host.endsWith(`.${entryDomain}`)) {
+        matchingDomainEntries.push({ entry, src, tgt, domain: entryDomain });
+      }
+    }
+    matchingDomainEntries.sort((a, b) => a.domain.length - b.domain.length);
+    for (const item of matchingDomainEntries) {
+      bySource.set(item.src.toLowerCase(), {
+        ...item.entry,
+        source: item.src,
+        target: item.tgt,
+        domain: item.domain,
+      });
+    }
+  }
+
+  return Array.from(bySource.values()).sort((a, b) => {
+    const ak = a.source.toLowerCase();
+    const bk = b.source.toLowerCase();
+    return ak < bk ? -1 : ak > bk ? 1 : 0;
+  });
+}
+
+/**
+ * Combines user custom style instruction with active glossary terms into one deterministic
+ * prompt string used for both systemPrompt and cache-key isolation.
+ */
+export function buildEffectiveStyleInstruction(
+  customStyleInstruction?: string,
+  glossary?: GlossaryEntry[],
+  pageDomain?: string,
+): string {
+  const parts: string[] = [];
+  const base = customStyleInstruction?.trim();
+  if (base) parts.push(base);
+
+  const activeGlossary = resolveActiveGlossary(glossary, pageDomain);
+  if (activeGlossary.length > 0) {
+    const rules = activeGlossary
+      .slice(0, 60)
+      .map((g) => `- ${g.source} => ${g.target}`)
+      .join('\n');
+    parts.push(
+      `Mandatory terminology glossary (always translate these exact source terms as specified):\n${rules}`,
+    );
+  }
+
+  return parts.join('\n');
+}
+
 function buildLanguageNaturalnessRules(
   targetLang: TargetLanguage,
   stylePreset: StylePresetId,
@@ -364,61 +460,150 @@ export function buildPolishUserPrompt(params: {
 }
 
 /**
- * Resiliently parses structured JSON batch translation responses from any of the 3 LLMs,
- * stripping accidental markdown code fences and validating IDs.
+ * Concise nuance/idiom/jargon explainer prompt for the Selection Card's "Explain" button.
+ * Reuses the exact structured JSON output contract so all 3 provider adapters work identically.
+ */
+export function buildExplainSystemPrompt(targetLang: TargetLanguage): string {
+  const langName = getTargetLanguagePromptName(targetLang);
+  return [
+    `You are a concise, helpful reading companion explaining a highlighted phrase or sentence in ${langName}.`,
+    'Guidelines:',
+    `- Write entirely in clear, natural ${langName} (keep key foreign idioms, expressions, or technical terms in quotes when explaining them).`,
+    '- Format as 2 to 4 short plain-text bullet lines starting with "• " (under ~120 words total). Do NOT use markdown headings (#) or bold (**).',
+    '- Cover: (1) core nuance / real meaning in context, (2) any idioms, cultural references, grammar, or technical jargon worth noting, and (3) a quick plain-language takeaway if helpful.',
+    '- Return ONLY valid JSON with the exact shape: {"translations":[{"id":"exp","text":"<bulleted explanation>"}]}. Do not add commentary or markdown fences.',
+  ].join('\n');
+}
+
+export function buildExplainUserPrompt(params: {
+  text: string;
+  translatedText?: string;
+  pageTitle?: string;
+}): string {
+  const parts: string[] = [];
+  const cleanTitle = params.pageTitle?.trim().slice(0, 140);
+  if (cleanTitle) {
+    parts.push(`[PAGE TITLE — CONTEXT ONLY]: ${cleanTitle}`);
+  }
+  parts.push(
+    JSON.stringify({
+      items: [
+        {
+          id: 'exp',
+          source: params.text,
+          ...(params.translatedText?.trim() ? { translation: params.translatedText.trim() } : {}),
+        },
+      ],
+    }),
+  );
+  return parts.join('\n');
+}
+
+/**
+ * Crisp 1-click webpage TL;DR summary prompt reusing the exact JSON output contract
+ * across Gemini, OpenAI, Anthropic, and Custom/Local OpenAI-compatible endpoints.
+ */
+export function buildSummarySystemPrompt(targetLang: TargetLanguage): string {
+  const langName = getTargetLanguagePromptName(targetLang);
+  return [
+    `You are an expert reading assistant producing a crisp webpage TL;DR summary in ${langName}.`,
+    'Guidelines:',
+    `- Write entirely in natural, scannable ${langName}.`,
+    '- Format: start with ONE concise overview sentence summarizing the page, followed by a blank line and 3 to 5 short plain-text bullet lines starting with "• " capturing the key takeaways, arguments, or numbers.',
+    '- Do NOT use markdown headings (#), bold (**), or extra preambles.',
+    '- Return ONLY valid JSON with the exact shape: {"translations":[{"id":"sum","text":"<summary>"}]}.',
+  ].join('\n');
+}
+
+export function buildSummaryUserPrompt(params: {
+  title?: string;
+  content: string;
+}): string {
+  const parts: string[] = [];
+  const cleanTitle = params.title?.trim().slice(0, 180);
+  if (cleanTitle) {
+    parts.push(`[PAGE TITLE]: ${cleanTitle}`);
+  }
+  parts.push(
+    JSON.stringify({
+      items: [
+        {
+          id: 'sum',
+          content: params.content.slice(0, 10_000),
+        },
+      ],
+    }),
+  );
+  return parts.join('\n');
+}
+
+/**
+ * Resiliently parses structured JSON batch translation responses from cloud or local LLMs,
+ * stripping reasoning blocks (`<think>...</think>`) and markdown code fences, scanning all
+ * top-level JSON objects, and coercing numeric IDs to strings.
  */
 export function parseBatchTranslationResponse(
   rawText: string,
   expectedItems: TranslationItem[],
 ): Record<string, string> {
-  const cleaned = stripCodeFences(rawText.trim());
-  const jsonCandidate = extractFirstJsonObject(cleaned);
-  if (!jsonCandidate) {
+  const withoutThinking = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  const cleaned = stripCodeFences(withoutThinking);
+  const candidates = extractJsonObjects(cleaned);
+  if (candidates.length === 0) {
     throw new Error('Response did not contain a valid JSON object');
   }
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(jsonCandidate);
-  } catch (err) {
-    throw new Error(`Invalid JSON payload: ${(err as Error).message}`);
-  }
-
   const expectedIds = new Set(expectedItems.map((i) => i.id));
-  const result: Record<string, string> = {};
+  let parsedAnyJson = false;
+  let lastParseError = '';
 
-  if (parsed && typeof parsed === 'object') {
-    const obj = parsed as Record<string, unknown>;
-    if (Array.isArray(obj.translations)) {
-      for (const entry of obj.translations) {
-        if (
-          entry &&
-          typeof entry === 'object' &&
-          typeof (entry as Record<string, unknown>).id === 'string' &&
-          typeof (entry as Record<string, unknown>).text === 'string'
-        ) {
-          const id = (entry as Record<string, string>).id!;
-          const text = (entry as Record<string, string>).text!;
-          if (expectedIds.has(id)) {
-            result[id] = text;
+  for (const candidate of candidates) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(candidate);
+      parsedAnyJson = true;
+    } catch (err) {
+      lastParseError = (err as Error).message;
+      continue;
+    }
+
+    const result: Record<string, string> = {};
+    if (parsed && typeof parsed === 'object') {
+      const obj = parsed as Record<string, unknown>;
+      if (Array.isArray(obj.translations)) {
+        for (const entry of obj.translations) {
+          if (!entry || typeof entry !== 'object') continue;
+          const rec = entry as Record<string, unknown>;
+          const rawId = rec.id;
+          const id =
+            typeof rawId === 'string'
+              ? rawId
+              : typeof rawId === 'number'
+                ? String(rawId)
+                : null;
+          if (id !== null && typeof rec.text === 'string' && expectedIds.has(id)) {
+            result[id] = rec.text;
+          }
+        }
+      } else {
+        // Fallback: handle direct map shape {"0": "...", "1": "..."} if a model simplifies the schema
+        for (const [key, val] of Object.entries(obj)) {
+          if (expectedIds.has(key) && typeof val === 'string') {
+            result[key] = val;
           }
         }
       }
-    } else {
-      // Fallback: handle direct map shape {"0": "...", "1": "..."} if a model simplifies the schema
-      for (const [key, val] of Object.entries(obj)) {
-        if (expectedIds.has(key) && typeof val === 'string') {
-          result[key] = val;
-        }
-      }
+    }
+
+    if (Object.keys(result).length > 0) {
+      return result;
     }
   }
 
-  if (Object.keys(result).length === 0) {
-    throw new Error('Parsed JSON contained zero matching translation IDs');
+  if (!parsedAnyJson) {
+    throw new Error(`Invalid JSON payload: ${lastParseError}`);
   }
-
-  return result;
+  throw new Error('Parsed JSON contained zero matching translation IDs');
 }
 
 function stripCodeFences(text: string): string {
@@ -426,15 +611,14 @@ function stripCodeFences(text: string): string {
   return match?.[1] ? match[1].trim() : text;
 }
 
-function extractFirstJsonObject(text: string): string | null {
-  const start = text.indexOf('{');
-  if (start === -1) return null;
-
+function extractJsonObjects(text: string): string[] {
+  const results: string[] = [];
   let depth = 0;
   let inString = false;
   let escaped = false;
+  let start = -1;
 
-  for (let i = start; i < text.length; i++) {
+  for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (inString) {
       if (escaped) {
@@ -448,15 +632,21 @@ function extractFirstJsonObject(text: string): string | null {
       if (ch === '"') {
         inString = true;
       } else if (ch === '{') {
+        if (depth === 0) {
+          start = i;
+        }
         depth++;
       } else if (ch === '}') {
-        depth--;
-        if (depth === 0) {
-          return text.slice(start, i + 1);
+        if (depth > 0) {
+          depth--;
+          if (depth === 0 && start !== -1) {
+            results.push(text.slice(start, i + 1));
+            start = -1;
+          }
         }
       }
     }
   }
 
-  return null;
+  return results;
 }

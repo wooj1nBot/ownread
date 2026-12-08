@@ -28,6 +28,24 @@ export function validateApiKeyInput(
   expectedProvider?: ProviderId | null,
 ): KeyDetectionResult {
   const cleanedKey = rawKey.trim();
+
+  // Custom OpenAI-compatible / local LLM endpoints accept empty or arbitrary non-whitespace keys
+  if (expectedProvider === 'custom') {
+    if (/\s/.test(cleanedKey)) {
+      return {
+        provider: 'custom',
+        cleanedKey,
+        validFormat: false,
+        reason: 'contains_whitespace',
+      };
+    }
+    return {
+      provider: 'custom',
+      cleanedKey,
+      validFormat: true,
+    };
+  }
+
   if (!cleanedKey) {
     return { provider: null, cleanedKey: '', validFormat: false, reason: 'empty' };
   }

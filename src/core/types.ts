@@ -1,8 +1,25 @@
-export type ProviderId = 'gemini' | 'openai' | 'anthropic';
+export type ProviderId = 'gemini' | 'openai' | 'anthropic' | 'custom';
+
+export interface CustomEndpointConfig {
+  baseUrl: string;
+  model: string;
+  apiKey?: string;
+  label?: string;
+}
+
+export interface GlossaryEntry {
+  id: string;
+  source: string;
+  target: string;
+  /** Empty or omitted applies globally; hostname (e.g. "react.dev") scopes to that domain */
+  domain?: string;
+}
 
 export type QualityTier = 'fast' | 'quality';
 
 export type DisplayMode = 'bilingual' | 'replace';
+
+export type TtsEnginePreference = 'auto' | 'browser';
 
 export type StylePresetId = 'natural' | 'tech' | 'news' | 'academic' | 'concise';
 
@@ -40,15 +57,22 @@ export interface ExtensionSettings {
   subscriptionPlan: SubscriptionPlanId | null;
   qualityTier: QualityTier;
   customModelOverrides: Partial<Record<ProviderId, string>>;
+  customEndpoint: CustomEndpointConfig;
+  enableProviderFallback: boolean;
   targetLang: TargetLanguage;
   displayMode: DisplayMode;
   stylePreset: StylePresetId;
   customStyleInstruction: string;
+  glossary: GlossaryEntry[];
   monthlyBudgetUsd: number;
   budgetHardStop: boolean;
   budgetResetDay: number;
   readerFocusMode: boolean;
+  ttsEngine: TtsEnginePreference;
   enableGlobalSelectionPopup: boolean;
+  enableHoverTranslate: boolean;
+  enableInputTranslate: boolean;
+  inputTranslateTargetLang: TargetLanguage;
   autoTranslateDomains: string[];
   onboardingCompleted: boolean;
   uiLang: UiLanguage;
@@ -171,16 +195,20 @@ export interface TabStatusSnapshot {
 export type RuntimeMessage =
   | { type: 'GET_STATE' }
   | { type: 'SAVE_SETTINGS'; patch: Partial<ExtensionSettings> }
-  | { type: 'PING_PROVIDER'; provider: ProviderId; apiKey: string; model?: string }
+  | { type: 'PING_PROVIDER'; provider: ProviderId; apiKey: string; model?: string; baseUrl?: string }
   | { type: 'TRANSLATE_SINGLE'; text: string; targetLang?: TargetLanguage; stylePreset?: StylePresetId }
   | { type: 'TOGGLE_PAGE_TRANSLATION'; tabId: number }
+  | { type: 'RETRANSLATE_PAGE'; tabId: number }
+  | { type: 'SUMMARIZE_PAGE'; tabId: number }
   | { type: 'SET_PAGE_DISPLAY_MODE'; tabId: number; displayMode: DisplayMode }
   | { type: 'GET_TAB_STATUS'; tabId: number }
   | { type: 'CLEAR_CACHE' }
   | { type: 'GET_CACHE_STATS' }
   | { type: 'RESET_USAGE_LEDGER' }
   | { type: 'SYNC_OPTIONAL_SCRIPTS' }
+  | { type: 'ENSURE_TAB_SCRIPT'; tabId: number }
   | { type: 'INJECT_PAGE_CSS' }
+  | { type: 'SET_DISPLAY_MODE_FROM_PAGE'; displayMode: DisplayMode }
   | { type: 'OPEN_ONBOARDING' }
   | { type: 'OPEN_OPTIONS' };
 
@@ -193,6 +221,7 @@ export type ContentToSwPortMessage =
       targetLang: TargetLanguage;
       stylePreset: StylePresetId;
       pageTitle?: string;
+      pageDomain?: string;
       priorContext?: ContextPair[];
     }
   | {
@@ -204,6 +233,7 @@ export type ContentToSwPortMessage =
       targetLang: TargetLanguage;
       stylePreset: StylePresetId;
       pageTitle?: string;
+      pageDomain?: string;
       priorContext?: ContextPair[];
     }
   | {
@@ -212,6 +242,28 @@ export type ContentToSwPortMessage =
       text: string;
       targetLang: TargetLanguage;
       stylePreset: StylePresetId;
+      pageDomain?: string;
+    }
+  | {
+      type: 'EXPLAIN_SELECTION';
+      requestId: string;
+      text: string;
+      translatedText?: string;
+      targetLang: TargetLanguage;
+      pageTitle?: string;
+    }
+  | {
+      type: 'SUMMARIZE_PAGE_CONTENT';
+      requestId: string;
+      title: string;
+      url: string;
+      content: string;
+      targetLang: TargetLanguage;
+    }
+  | {
+      type: 'SYNTHESIZE_SPEECH';
+      requestId: string;
+      text: string;
     }
   | {
       type: 'CANCEL_TAB_TRANSLATION';
@@ -228,6 +280,7 @@ export type SwToContentPortMessage =
       requestId: string;
       results: TranslationResultItem[];
       budget: BudgetCheckResult;
+      fallbackProvider?: ProviderId;
     }
   | {
       type: 'POLISH_RESULT';
@@ -243,6 +296,29 @@ export type SwToContentPortMessage =
       translatedText: string;
       fromCache: boolean;
       budget: BudgetCheckResult;
+    }
+  | {
+      type: 'EXPLAIN_RESULT';
+      requestId: string;
+      explanation: string;
+      fromCache: boolean;
+      budget: BudgetCheckResult;
+    }
+  | {
+      type: 'SUMMARY_RESULT';
+      requestId: string;
+      summary: string;
+      fromCache: boolean;
+      budget: BudgetCheckResult;
+    }
+  | {
+      type: 'SPEECH_RESULT';
+      requestId: string;
+      engine: 'gemini' | 'fallback';
+      audioBase64?: string;
+      mimeType?: string;
+      fromCache?: boolean;
+      budget?: BudgetCheckResult;
     }
   | {
       type: 'BATCH_ERROR';

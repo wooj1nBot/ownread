@@ -135,14 +135,20 @@ export class IncrementalTranslationStreamParser {
   private tryEmitObject(rawObj: string): void {
     try {
       const parsed = JSON.parse(rawObj) as { id?: unknown; text?: unknown };
+      const id =
+        typeof parsed.id === 'string'
+          ? parsed.id
+          : typeof parsed.id === 'number'
+            ? String(parsed.id)
+            : null;
       if (
-        typeof parsed.id === 'string' &&
+        id !== null &&
         typeof parsed.text === 'string' &&
-        this.expectedIds.has(parsed.id) &&
-        !this.emittedIds.has(parsed.id)
+        this.expectedIds.has(id) &&
+        !this.emittedIds.has(id)
       ) {
-        this.emittedIds.add(parsed.id);
-        this.onItem(parsed.id, parsed.text);
+        this.emittedIds.add(id);
+        this.onItem(id, parsed.text);
       }
     } catch {
       // Ignore malformed fragment; authoritative full parse runs at stream end

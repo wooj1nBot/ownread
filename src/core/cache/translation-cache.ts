@@ -35,11 +35,14 @@ export interface CacheKeyInput {
   modelTier: QualityTier;
   /** Resolved concrete model ID so custom model overrides never collide in cache */
   modelId?: string;
+  /** Custom endpoint Base URL (isolates local/custom servers that share model names) */
+  baseUrl?: string;
 }
 
 export async function buildCacheKey(input: CacheKeyInput): Promise<string> {
   const normalizedText = input.text.replace(/\s+/g, ' ').trim();
-  const payload = [
+  const baseUrlNorm = (input.baseUrl ?? '').trim().replace(/\/+$/, '').toLowerCase();
+  const parts = [
     'v2',
     input.provider,
     input.modelTier,
@@ -48,7 +51,11 @@ export async function buildCacheKey(input: CacheKeyInput): Promise<string> {
     input.stylePreset,
     (input.customStyleInstruction ?? '').trim(),
     normalizedText,
-  ].join('\u001f');
+  ];
+  if (baseUrlNorm) {
+    parts.push(`base:${baseUrlNorm}`);
+  }
+  const payload = parts.join('\u001f');
 
   const bytes = new TextEncoder().encode(payload);
   const digest = await crypto.subtle.digest('SHA-256', bytes);
@@ -79,13 +86,18 @@ export class TranslationCache {
             store.createIndex('by-accessed', 'lastAccessedAt');
           }
         },
+      }).catch((err) => {
+        this.dbPromise = null;
+        throw err;
       });
     }
     return this.dbPromise;
   }
 
   private setMemory(key: string, translatedText: string, expiresAt: number): void {
-    if (this.memory.size >= MAX_MEMORY_ENTRIES) {
+    if (this.memory.has(key)) {
+      this.memory.delete(key);
+    } else if (this.memory.size >= MAX_MEMORY_ENTRIES) {
       const oldestKey = this.memory.keys().next().value;
       if (oldestKey !== undefined) {
         this.memory.delete(oldestKey);
@@ -148,6 +160,7 @@ export class TranslationCache {
 
       const records = await Promise.all(missingFromMem.map((k) => store.get(k)));
       const expiredKeys: string[] = [];
+      const staleAccessRecords: CacheRecord[] = [];
 
       for (const record of records) {
         if (!record) continue;
@@ -157,14 +170,20 @@ export class TranslationCache {
         }
         hits.set(record.key, record.translatedText);
         this.setMemory(record.key, record.translatedText, record.createdAt + this.ttlMs);
+        if (now - record.lastAccessedAt > 60 * 60 * 1000) {
+          staleAccessRecords.push({ ...record, lastAccessedAt: now });
+        }
       }
 
       await tx.done;
 
-      if (expiredKeys.length > 0) {
-        const delTx = db.transaction(STORE_NAME, 'readwrite');
-        await Promise.all(expiredKeys.map((k) => delTx.store.delete(k)));
-        await delTx.done;
+      if (expiredKeys.length > 0 || staleAccessRecords.length > 0) {
+        const writeTx = db.transaction(STORE_NAME, 'readwrite');
+        await Promise.all([
+          ...expiredKeys.map((k) => writeTx.store.delete(k)),
+          ...staleAccessRecords.map((rec) => writeTx.store.put(rec)),
+        ]);
+        await writeTx.done;
       }
     } catch {
       // Fail open on IndexedDB errors so translation still works

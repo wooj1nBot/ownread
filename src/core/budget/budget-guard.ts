@@ -1,4 +1,4 @@
-import { estimateCostUsd } from '../providers/pricing';
+import { estimateCostUsd, isLocalEndpointUrl } from '../providers/pricing';
 import type {
   BudgetCheckResult,
   ExtensionSettings,
@@ -68,6 +68,7 @@ export function createEmptyLedger(periodKey: string): UsageLedger {
       gemini: emptyStats(),
       openai: emptyStats(),
       anthropic: emptyStats(),
+      custom: emptyStats(),
     },
   };
 }
@@ -140,17 +141,49 @@ export class BudgetGuard {
     return next;
   }
 
-  async getLedger(resetDay: number, now = new Date()): Promise<UsageLedger> {
-    const periodKey = computeBillingPeriodKey(now, resetDay);
-    const raw = (await this.store.get(USAGE_STORAGE_KEY)) as UsageLedger | undefined;
-
+  private normalizeLedger(raw: Partial<UsageLedger> | undefined, periodKey: string): UsageLedger {
+    const fresh = createEmptyLedger(periodKey);
     if (!raw || raw.periodKey !== periodKey) {
-      const fresh = createEmptyLedger(periodKey);
-      await this.store.set(USAGE_STORAGE_KEY, fresh);
       return fresh;
     }
 
-    return raw;
+    const rawByProvider = (raw.byProvider ?? {}) as Partial<
+      Record<ProviderId, Partial<UsageLedger['byProvider'][ProviderId]>>
+    >;
+    const mergeSlot = (p: ProviderId) => ({
+      costUsd: Number(rawByProvider[p]?.costUsd) || 0,
+      inputTokens: Number(rawByProvider[p]?.inputTokens) || 0,
+      outputTokens: Number(rawByProvider[p]?.outputTokens) || 0,
+      cachedTokens: Number(rawByProvider[p]?.cachedTokens) || 0,
+      requests: Number(rawByProvider[p]?.requests) || 0,
+    });
+
+    return {
+      periodKey,
+      totalCostUsd: Number(raw.totalCostUsd) || 0,
+      totalInputTokens: Number(raw.totalInputTokens) || 0,
+      totalOutputTokens: Number(raw.totalOutputTokens) || 0,
+      totalCachedTokens: Number(raw.totalCachedTokens) || 0,
+      totalRequests: Number(raw.totalRequests) || 0,
+      cacheHits: Number(raw.cacheHits) || 0,
+      estimatedSavedUsd: Number(raw.estimatedSavedUsd) || 0,
+      byProvider: {
+        gemini: mergeSlot('gemini'),
+        openai: mergeSlot('openai'),
+        anthropic: mergeSlot('anthropic'),
+        custom: mergeSlot('custom'),
+      },
+    };
+  }
+
+  /**
+   * Pure read-and-normalize of the active billing period ledger (never writes outside
+   * `enqueue()`, eliminating midnight rollover write races with `recordUsage`).
+   */
+  async getLedger(resetDay: number, now = new Date()): Promise<UsageLedger> {
+    const periodKey = computeBillingPeriodKey(now, resetDay);
+    const raw = (await this.store.get(USAGE_STORAGE_KEY)) as Partial<UsageLedger> | undefined;
+    return this.normalizeLedger(raw, periodKey);
   }
 
   async check(settings: ExtensionSettings, now = new Date()): Promise<BudgetCheckResult> {
@@ -169,12 +202,13 @@ export class BudgetGuard {
       const now = params.now ?? new Date();
       const ledger = await this.getLedger(params.settings.budgetResetDay, now);
 
-      // For Gemini Free Tier, API calls are $0, though we still track tokens & requests.
+      // Gemini Free Tier and local custom LLMs (Ollama / LM Studio) incur $0 billed API cost.
       const isFreeTierPlan =
-        params.provider === 'gemini' && params.settings.subscriptionPlan === 'gemini-free';
+        (params.provider === 'gemini' && params.settings.subscriptionPlan === 'gemini-free') ||
+        (params.provider === 'custom' && isLocalEndpointUrl(params.settings.customEndpoint?.baseUrl));
       const deltaCostUsd = isFreeTierPlan
         ? 0
-        : estimateCostUsd(params.modelId, params.usage, params.provider);
+        : estimateCostUsd(params.modelId, params.usage, params.provider, now.getTime());
 
       const inputTokens = Math.max(0, params.usage.inputTokens);
       const outputTokens = Math.max(0, params.usage.outputTokens);

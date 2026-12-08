@@ -14,7 +14,7 @@ import {
   parseBatchTranslationResponse,
 } from '@/core/translator/presets';
 import { IncrementalTranslationStreamParser } from '@/core/translator/stream-parser';
-import { ProviderError } from '@/core/types';
+import type { ProviderError } from '@/core/types';
 
 afterEach(() => {
   vi.restoreAllMocks();

@@ -111,6 +111,8 @@ export const MODEL_CATALOG: Record<string, ModelSpec> = {
   },
 };
 
+export const DEFAULT_GEMINI_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
+
 export const DEFAULT_MODELS: Record<ProviderId, Record<QualityTier, string>> = {
   gemini: {
     fast: 'gemini-3.5-flash-lite',
@@ -123,6 +125,10 @@ export const DEFAULT_MODELS: Record<ProviderId, Record<QualityTier, string>> = {
   anthropic: {
     fast: 'claude-haiku-5-5',
     quality: 'claude-sonnet-5-5',
+  },
+  custom: {
+    fast: 'llama3.2',
+    quality: 'llama3.2',
   },
 };
 
@@ -157,13 +163,43 @@ export const PROVIDER_META: Record<
     apiKeyUrl: 'https://console.anthropic.com/settings/keys',
     accentColor: '#d97706',
   },
+  custom: {
+    name: 'OpenAI-Compatible / Local',
+    shortName: 'Custom',
+    keyPlaceholder: 'sk-... (optional for Ollama)',
+    apiKeyUrl: 'https://ollama.com/',
+    accentColor: '#7c3aed',
+  },
 };
+
+export function isLocalEndpointUrl(baseUrl?: string): boolean {
+  if (!baseUrl) return false;
+  try {
+    const parsed = new URL(baseUrl.trim());
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host.startsWith('127.') ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host.endsWith('.local')
+    );
+  } catch {
+    return false;
+  }
+}
 
 export function resolveModelId(
   provider: ProviderId,
   tier: QualityTier,
   overrides?: ExtensionSettings['customModelOverrides'],
+  customEndpointModel?: string,
 ): string {
+  if (provider === 'custom') {
+    const endpointModel = customEndpointModel?.trim();
+    if (endpointModel) return endpointModel;
+  }
   const override = overrides?.[provider]?.trim();
   if (override) return override;
   return DEFAULT_MODELS[provider][tier];
@@ -171,6 +207,35 @@ export function resolveModelId(
 
 export function getModelsForProvider(provider: ProviderId): ModelSpec[] {
   return Object.values(MODEL_CATALOG).filter((m) => m.provider === provider);
+}
+
+function getAuxiliaryModelPricing(
+  modelId: string,
+  nowMs = Date.now(),
+): {
+  inputPerMillionUsd: number;
+  outputPerMillionUsd: number;
+  cachedInputPerMillionUsd: number;
+} | null {
+  if (modelId === DEFAULT_GEMINI_TTS_MODEL) {
+    // Gemini 3.8 Flash-Lite TTS: $0.50/$6.00 through Dec 31, 2026; $1.00/$12.00 from Jan 1, 2027
+    const is2027OrLater = nowMs >= Date.UTC(2027, 0, 1);
+    const input = is2027OrLater ? 1.0 : 0.5;
+    const output = is2027OrLater ? 12.0 : 6.0;
+    return {
+      inputPerMillionUsd: input,
+      outputPerMillionUsd: output,
+      cachedInputPerMillionUsd: input * 0.1,
+    };
+  }
+  if (modelId === 'gemini-3.8-flash-tts') {
+    return {
+      inputPerMillionUsd: 1.0,
+      outputPerMillionUsd: 12.0,
+      cachedInputPerMillionUsd: 0.1,
+    };
+  }
+  return null;
 }
 
 /**
@@ -181,15 +246,18 @@ export function estimateCostUsd(
   modelId: string,
   usage: TokenUsage,
   fallbackProvider?: ProviderId,
+  nowMs?: number,
 ): number {
+  const auxSpec = getAuxiliaryModelPricing(modelId, nowMs);
   const spec =
+    auxSpec ??
     MODEL_CATALOG[modelId] ??
-    (fallbackProvider
+    (fallbackProvider && fallbackProvider !== 'custom'
       ? MODEL_CATALOG[DEFAULT_MODELS[fallbackProvider].fast]
       : undefined);
 
-  const inputRate = spec?.inputPerMillionUsd ?? 0.3;
-  const outputRate = spec?.outputPerMillionUsd ?? 1.5;
+  const inputRate = spec?.inputPerMillionUsd ?? (fallbackProvider === 'custom' ? 0.15 : 0.3);
+  const outputRate = spec?.outputPerMillionUsd ?? (fallbackProvider === 'custom' ? 0.6 : 1.5);
   const cachedRate = spec?.cachedInputPerMillionUsd ?? inputRate * 0.1;
 
   const cachedTokens = Math.max(0, Math.min(usage.cachedTokens ?? 0, usage.inputTokens));

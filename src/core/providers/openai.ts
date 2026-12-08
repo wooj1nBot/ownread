@@ -13,7 +13,10 @@ import {
   readSseEvents,
 } from '../translator/stream-parser';
 import {
+  mapTransientHttpStatus,
   parseRetryAfterMs,
+  safeReadJson,
+  wrapStreamRead,
   type ProviderAdapter,
   type ProviderTranslateParams,
 } from './types';
@@ -75,6 +78,8 @@ function mapOpenAiError(
       retryAfterMs: parseRetryAfterMs(retryAfter) ?? 4_000,
     });
   }
+  const transient = mapTransientHttpStatus(status, msg, retryAfter);
+  if (transient) return transient;
   return new ProviderError('UNKNOWN', msg, { status });
 }
 
@@ -131,7 +136,7 @@ export const openaiAdapter: ProviderAdapter = {
     }
 
     if (!response.ok) {
-      const errData = (await response.json().catch(() => null)) as OpenAiChatResponse | null;
+      const errData = await safeReadJson<OpenAiChatResponse>(response, params.signal);
       throw mapOpenAiError(response.status, errData, response.headers.get('retry-after'));
     }
 
@@ -140,22 +145,27 @@ export const openaiAdapter: ProviderAdapter = {
 
     if (useStream && response.body && params.onPartialItem) {
       const parser = new IncrementalTranslationStreamParser(params.items, params.onPartialItem);
-      await readSseEvents(response, (dataPayload) => {
-        try {
-          const evt = JSON.parse(dataPayload) as {
-            choices?: Array<{ delta?: { content?: string | null } }>;
-            usage?: OpenAiChatResponse['usage'];
-          };
-          const delta = evt.choices?.[0]?.delta?.content ?? '';
-          if (delta) parser.push(delta);
-          if (evt.usage) latestUsage = evt.usage;
-        } catch {
-          // Ignore malformed SSE chunk
-        }
-      });
+      await wrapStreamRead(
+        () =>
+          readSseEvents(response, (dataPayload) => {
+            try {
+              const evt = JSON.parse(dataPayload) as {
+                choices?: Array<{ delta?: { content?: string | null } }>;
+                usage?: OpenAiChatResponse['usage'];
+              };
+              const delta = evt.choices?.[0]?.delta?.content ?? '';
+              if (delta) parser.push(delta);
+              if (evt.usage) latestUsage = evt.usage;
+            } catch {
+              // Ignore malformed SSE chunk
+            }
+          }),
+        params.signal,
+        'OpenAI',
+      );
       rawText = parser.getFullText();
     } else {
-      const data = (await response.json().catch(() => null)) as OpenAiChatResponse | null;
+      const data = await safeReadJson<OpenAiChatResponse>(response, params.signal);
       rawText = data?.choices?.[0]?.message?.content ?? '';
       latestUsage = data?.usage;
     }

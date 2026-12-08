@@ -13,7 +13,10 @@ import {
   readSseEvents,
 } from '../translator/stream-parser';
 import {
+  mapTransientHttpStatus,
   parseRetryAfterMs,
+  safeReadJson,
+  wrapStreamRead,
   type ProviderAdapter,
   type ProviderTranslateParams,
 } from './types';
@@ -94,6 +97,8 @@ function mapAnthropicError(
       retryAfterMs: parseRetryAfterMs(retryAfter) ?? 4_000,
     });
   }
+  const transient = mapTransientHttpStatus(status, msg, retryAfter);
+  if (transient) return transient;
   return new ProviderError('UNKNOWN', msg, { status });
 }
 
@@ -144,7 +149,7 @@ export const anthropicAdapter: ProviderAdapter = {
     }
 
     if (!response.ok) {
-      const errData = (await response.json().catch(() => null)) as AnthropicResponse | null;
+      const errData = await safeReadJson<AnthropicResponse>(response, params.signal);
       throw mapAnthropicError(response.status, errData, response.headers.get('retry-after'));
     }
 
@@ -156,35 +161,40 @@ export const anthropicAdapter: ProviderAdapter = {
 
     if (useStream && response.body && params.onPartialItem) {
       const parser = new IncrementalTranslationStreamParser(params.items, params.onPartialItem);
-      await readSseEvents(response, (payload) => {
-        try {
-          const evt = JSON.parse(payload) as {
-            type?: string;
-            message?: { usage?: AnthropicResponse['usage'] };
-            delta?: { type?: string; text?: string };
-            usage?: AnthropicResponse['usage'];
-          };
-          if (evt.type === 'message_start' && evt.message?.usage) {
-            baseInputTokens = evt.message.usage.input_tokens ?? baseInputTokens;
-            cachedTokens = evt.message.usage.cache_read_input_tokens ?? cachedTokens;
-            cacheCreationTokens = evt.message.usage.cache_creation_input_tokens ?? cacheCreationTokens;
-            outputTokens = evt.message.usage.output_tokens ?? outputTokens;
-          } else if (evt.type === 'content_block_delta' && evt.delta?.type === 'text_delta' && evt.delta.text) {
-            parser.push(evt.delta.text);
-          } else if (evt.type === 'message_delta' && evt.usage) {
-            if (evt.usage.output_tokens !== undefined) outputTokens = evt.usage.output_tokens;
-            if (evt.usage.input_tokens !== undefined) baseInputTokens = evt.usage.input_tokens;
-            if (evt.usage.cache_read_input_tokens !== undefined) {
-              cachedTokens = evt.usage.cache_read_input_tokens;
+      await wrapStreamRead(
+        () =>
+          readSseEvents(response, (payload) => {
+            try {
+              const evt = JSON.parse(payload) as {
+                type?: string;
+                message?: { usage?: AnthropicResponse['usage'] };
+                delta?: { type?: string; text?: string };
+                usage?: AnthropicResponse['usage'];
+              };
+              if (evt.type === 'message_start' && evt.message?.usage) {
+                baseInputTokens = evt.message.usage.input_tokens ?? baseInputTokens;
+                cachedTokens = evt.message.usage.cache_read_input_tokens ?? cachedTokens;
+                cacheCreationTokens = evt.message.usage.cache_creation_input_tokens ?? cacheCreationTokens;
+                outputTokens = evt.message.usage.output_tokens ?? outputTokens;
+              } else if (evt.type === 'content_block_delta' && evt.delta?.type === 'text_delta' && evt.delta.text) {
+                parser.push(evt.delta.text);
+              } else if (evt.type === 'message_delta' && evt.usage) {
+                if (evt.usage.output_tokens !== undefined) outputTokens = evt.usage.output_tokens;
+                if (evt.usage.input_tokens !== undefined) baseInputTokens = evt.usage.input_tokens;
+                if (evt.usage.cache_read_input_tokens !== undefined) {
+                  cachedTokens = evt.usage.cache_read_input_tokens;
+                }
+              }
+            } catch {
+              // Ignore malformed SSE event
             }
-          }
-        } catch {
-          // Ignore malformed SSE event
-        }
-      });
+          }),
+        params.signal,
+        'Anthropic',
+      );
       rawText = parser.getFullText();
     } else {
-      const data = (await response.json().catch(() => null)) as AnthropicResponse | null;
+      const data = await safeReadJson<AnthropicResponse>(response, params.signal);
       rawText =
         data?.content
           ?.filter((block) => block.type === 'text')
