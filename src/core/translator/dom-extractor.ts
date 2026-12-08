@@ -1,10 +1,23 @@
 import type { TargetLanguage } from '../types';
-import { serializeBlockMarkup, type SerializedBlock } from './inline-markup';
+import {
+  MEDIA_OPAQUE_TAGS,
+  serializeNodesMarkup,
+  TEXT_OPAQUE_TAGS,
+  type SerializedBlock,
+} from './inline-markup';
 
 export interface ExtractedBlock {
   id: string;
   element: HTMLElement;
+  /** Exact contiguous inline ChildNodes belonging to this run inside `element` */
+  nodes: ChildNode[];
   serialized: SerializedBlock;
+  /** True for tight UI slots (nowrap, ellipsis, fixed height, buttons) where Bilingual auto-degrades to safe Replace */
+  tightLayout: boolean;
+  /** True for headings, table cells, centered/right-aligned or narrow boxes (renders clean bilingual without left bar) */
+  cleanVisual: boolean;
+  /** True when the block uses `-webkit-line-clamp` without a rigid pixel height (safe to unclamp in bilingual) */
+  shouldUnclamp: boolean;
 }
 
 const SKIP_TAGS = new Set([
@@ -23,6 +36,8 @@ const SKIP_TAGS = new Set([
   'INPUT',
   'SELECT',
   'OPTION',
+  'OPTGROUP',
+  'DATALIST',
   'IFRAME',
   'AUDIO',
   'VIDEO',
@@ -34,55 +49,248 @@ const SKIP_TAGS = new Set([
   'BR',
   'HR',
   'IMG',
+  'PICTURE',
+  'SOURCE',
+  'WBR',
 ]);
 
-const PREFERRED_BLOCK_TAGS = new Set([
-  'P',
+const BLOCK_LEVEL_TAGS = new Set([
+  'ADDRESS',
+  'ARTICLE',
+  'ASIDE',
+  'BLOCKQUOTE',
+  'DD',
+  'DETAILS',
+  'DIALOG',
+  'DIV',
+  'DL',
+  'DT',
+  'FIELDSET',
+  'FIGCAPTION',
+  'FIGURE',
+  'FOOTER',
+  'FORM',
   'H1',
   'H2',
   'H3',
   'H4',
   'H5',
   'H6',
+  'HEADER',
+  'HGROUP',
+  'HR',
   'LI',
-  'BLOCKQUOTE',
-  'FIGCAPTION',
+  'MAIN',
+  'NAV',
+  'OL',
+  'P',
+  'PRE',
+  'SECTION',
+  'SUMMARY',
+  'TABLE',
+  'TBODY',
+  'TD',
+  'TFOOT',
+  'TH',
+  'THEAD',
+  'TR',
+  'UL',
+]);
+
+const HEADING_OR_CLEAN_TAGS = new Set([
+  'H1',
+  'H2',
+  'H3',
+  'H4',
+  'H5',
+  'H6',
   'TD',
   'TH',
-  'DT',
-  'DD',
-  'SUMMARY',
+  'FIGCAPTION',
   'CAPTION',
+  'SUMMARY',
+  'DT',
   'LABEL',
 ]);
 
-const CONTAINER_FALLBACK_TAGS = new Set([
-  'DIV',
-  'ARTICLE',
-  'SECTION',
-  'MAIN',
-  'ASIDE',
-  'HEADER',
-  'FOOTER',
-  'SPAN',
-  'A',
+const READER_CHROME_TAGS = new Set(['NAV', 'FOOTER', 'ASIDE', 'BUTTON']);
+const READER_CHROME_ROLES = new Set([
+  'navigation',
+  'contentinfo',
+  'complementary',
+  'banner',
+  'button',
+  'tab',
+  'tablist',
+  'menu',
+  'menubar',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'toolbar',
+  'switch',
+  'option',
+  'progressbar',
+  'slider',
+]);
+
+const TIGHT_UI_ROLES = new Set([
+  'button',
+  'tab',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'option',
+  'switch',
 ]);
 
 const MIN_TEXT_LENGTH = 2;
 const MAX_SINGLE_BLOCK_LENGTH = 3_500;
 
-const READER_CHROME_TAGS = new Set(['NAV', 'FOOTER', 'ASIDE']);
-const READER_CHROME_ROLES = new Set(['navigation', 'contentinfo', 'complementary']);
+export function getStyleValue(el: HTMLElement, prop: keyof CSSStyleDeclaration): string {
+  const inlineVal = el.style ? String(el.style[prop] ?? '').trim().toLowerCase() : '';
+  if (inlineVal) return inlineVal;
+  if (typeof window === 'undefined' || !window.getComputedStyle) return '';
+  try {
+    return String(window.getComputedStyle(el)[prop] ?? '').trim().toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+export function getComputedDisplay(el: HTMLElement): string {
+  return getStyleValue(el, 'display');
+}
+
+export function isBlockElement(el: HTMLElement): boolean {
+  const disp = getComputedDisplay(el);
+  if (disp) {
+    if (disp === 'inline' || disp === 'contents') return false;
+    if (
+      disp === 'block' ||
+      disp === 'list-item' ||
+      disp === 'flex' ||
+      disp === 'grid' ||
+      disp === 'table' ||
+      disp === 'table-row' ||
+      disp === 'table-row-group' ||
+      disp === 'table-header-group' ||
+      disp === 'table-footer-group' ||
+      disp === 'table-cell' ||
+      disp === 'flow-root' ||
+      disp === '-webkit-box'
+    ) {
+      return true;
+    }
+  }
+  return BLOCK_LEVEL_TAGS.has(el.tagName.toUpperCase());
+}
+
+export function isFlexOrGridLayout(el: HTMLElement): { isFlexRow: boolean; isGrid: boolean } {
+  const disp = getComputedDisplay(el);
+  if (disp === 'grid' || disp === 'inline-grid') {
+    return { isFlexRow: false, isGrid: true };
+  }
+  if (disp === 'flex' || disp === 'inline-flex') {
+    const dir = getStyleValue(el, 'flexDirection') || 'row';
+    return { isFlexRow: !dir.startsWith('column'), isGrid: false };
+  }
+  return { isFlexRow: false, isGrid: false };
+}
+
+function getLineClampCount(el: HTMLElement): number {
+  const raw =
+    getStyleValue(el, 'webkitLineClamp' as keyof CSSStyleDeclaration) ||
+    getStyleValue(el, 'lineClamp' as keyof CSSStyleDeclaration);
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+export function classifyBlockLayout(
+  el: HTMLElement,
+  plainTextLength: number,
+): { tightLayout: boolean; cleanVisual: boolean; shouldUnclamp: boolean } {
+  const tag = el.tagName.toUpperCase();
+  const role = el.getAttribute('role')?.trim().toLowerCase() ?? '';
+  const disp = getComputedDisplay(el);
+  const ws = getStyleValue(el, 'whiteSpace');
+  const to = getStyleValue(el, 'textOverflow');
+  const ov = getStyleValue(el, 'overflow') || getStyleValue(el, 'overflowY');
+  const h = getStyleValue(el, 'height');
+  const maxH = getStyleValue(el, 'maxHeight');
+  const align = getStyleValue(el, 'textAlign');
+  const clampCount = getLineClampCount(el);
+
+  const hasExplicitHeight = Boolean(
+    (h && h !== 'auto' && h !== 'none' && h !== 'fit-content' && h !== 'min-content' && h !== 'max-content') ||
+      (maxH && maxH !== 'none'),
+  );
+  const shouldUnclamp = clampCount > 0 && !hasExplicitHeight;
+
+  let tightLayout = false;
+  if (tag === 'BUTTON' || TIGHT_UI_ROLES.has(role) || el.closest('button')) {
+    tightLayout = true;
+  } else if (ws === 'nowrap' || ws === 'pre' || to === 'ellipsis') {
+    tightLayout = true;
+  } else if ((ov === 'hidden' || ov === 'clip') && hasExplicitHeight && clampCount === 0) {
+    tightLayout = true;
+  } else if (
+    (disp === 'inline-flex' || (disp === 'flex' && isFlexOrGridLayout(el).isFlexRow)) &&
+    plainTextLength < 36
+  ) {
+    tightLayout = true;
+  }
+
+  let rectWidth = 0;
+  try {
+    rectWidth = el.getBoundingClientRect().width;
+  } catch {
+    rectWidth = 0;
+  }
+
+  const cleanVisual =
+    HEADING_OR_CLEAN_TAGS.has(tag) ||
+    align === 'center' ||
+    align === 'right' ||
+    align === 'end' ||
+    plainTextLength < 28 ||
+    (rectWidth > 0 && rectWidth < 220);
+
+  return { tightLayout, cleanVisual, shouldUnclamp };
+}
+
+function isEditableAttr(el: HTMLElement): boolean {
+  if (el.isContentEditable) return true;
+  const ce = el.getAttribute('contenteditable');
+  return ce === '' || ce === 'true' || ce === 'plaintext-only';
+}
+
+function isStickyTopChrome(el: HTMLElement): boolean {
+  const pos = getStyleValue(el, 'position');
+  if (pos !== 'fixed' && pos !== 'sticky') return false;
+  try {
+    const rect = el.getBoundingClientRect();
+    if (rect.height > 0 && rect.height <= 110 && rect.top <= 40) {
+      return true;
+    }
+  } catch {
+    // Ignore in non-layout environments
+  }
+  return false;
+}
 
 export function shouldSkipElement(el: HTMLElement, readerFocusMode = false): boolean {
   const upperTag = el.tagName.toUpperCase();
   if (SKIP_TAGS.has(upperTag)) return true;
+  if (upperTag === 'OWNREAD-TR' || upperTag === 'OWNREAD-DOT') return true;
   if (readerFocusMode) {
     if (READER_CHROME_TAGS.has(upperTag)) return true;
+    if (upperTag === 'HEADER' && !el.closest('article, main')) return true;
     const role = el.getAttribute('role')?.trim().toLowerCase();
     if (role && READER_CHROME_ROLES.has(role)) return true;
+    if (isStickyTopChrome(el)) return true;
   }
-  if (el.isContentEditable || el.getAttribute('contenteditable') === 'true') return true;
+  if (isEditableAttr(el)) return true;
   if (el.getAttribute('translate') === 'no' || el.classList.contains('notranslate')) return true;
   if (
     el.hasAttribute('data-cl-root') ||
@@ -96,9 +304,10 @@ export function shouldSkipElement(el: HTMLElement, readerFocusMode = false): boo
 }
 
 function isVisuallyHidden(el: HTMLElement): boolean {
-  if (typeof window === 'undefined' || !window.getComputedStyle) return false;
-  const style = window.getComputedStyle(el);
-  return style.display === 'none' || style.visibility === 'hidden';
+  const disp = getComputedDisplay(el);
+  if (disp === 'none') return true;
+  const vis = getStyleValue(el, 'visibility');
+  return vis === 'hidden' || vis === 'collapse';
 }
 
 /**
@@ -107,14 +316,18 @@ function isVisuallyHidden(el: HTMLElement): boolean {
 export function isNonTranslatableText(text: string): boolean {
   const trimmed = text.trim();
   if (trimmed.length < MIN_TEXT_LENGTH) return true;
-  // Pure URL or email
   if (/^(https?:\/\/|www\.|mailto:)\S+$/i.test(trimmed)) return true;
   if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) return true;
-  // Pure numbers / dates / currency / punctuation / emoji without letters
   const lettersOnly = trimmed.replace(/[\p{P}\p{S}\p{N}\s]+/gu, '');
   if (lettersOnly.length < 2) return true;
   return false;
 }
+
+const TRADITIONAL_ONLY_CHARS =
+  /[繁體網頁翻譯語言閱讀軟體網路資電點開關機書學國東車長門風馬鳥魚龍龜邊過還進這為與從將對說請謝讓認變實際當經總給統維續線結網處號見觀覺設試話該詳調論識證議護貝財貨責質購費貿贏轉輕載輸辦達運遠適選部郵都配醫釋量針銀錯鍵鏡防響頂項順須預領題額願飛飯館驗高麵黃齊]/g;
+
+const SIMPLIFIED_ONLY_CHARS =
+  /[简体网页翻译语言阅读软件网络资电点开关机书学国东车长门风马鸟鱼龙龟边过还进这为与从将对说请谢让认变实际当经总给统维续线结网处号见观觉设试话该详调论识证议护贝财货责质购费贸赢转轻载输办达运远适选部邮都配医释量针银错键镜防响顶项顺须预领题额愿飞饭馆验体面黄齐]/g;
 
 /**
  * Skips paragraphs already written predominantly in the user's target script
@@ -138,7 +351,12 @@ export function isAlreadyTargetLanguage(text: string, targetLang: TargetLanguage
   if (targetLang === 'zh-CN' || targetLang === 'zh-TW') {
     const cjk = (letters.match(/[\u4E00-\u9FFF]/g) ?? []).length;
     const kana = (letters.match(/[\u3040-\u309F\u30A0-\u30FF]/g) ?? []).length;
-    return kana === 0 && cjk / letters.length >= 0.7;
+    if (kana !== 0 || cjk / letters.length < 0.7) return false;
+    const tradCount = (letters.match(TRADITIONAL_ONLY_CHARS) ?? []).length;
+    const simpCount = (letters.match(SIMPLIFIED_ONLY_CHARS) ?? []).length;
+    if (targetLang === 'zh-CN' && tradCount > simpCount) return false;
+    if (targetLang === 'zh-TW' && simpCount > tradCount) return false;
+    return true;
   }
 
   if (targetLang === 'ru') {
@@ -165,83 +383,194 @@ export function isAlreadyTargetLanguage(text: string, targetLang: TargetLanguage
   return false;
 }
 
-function hasDirectMeaningfulText(el: HTMLElement): boolean {
-  for (const child of Array.from(el.childNodes)) {
-    if (child.nodeType === Node.TEXT_NODE && (child.textContent ?? '').trim().length >= MIN_TEXT_LENGTH) {
-      return true;
-    }
-  }
-  return false;
+function isRunBoundaryElement(el: HTMLElement): boolean {
+  const tag = el.tagName.toUpperCase();
+  if (tag === 'PRE' || tag === 'TABLE' || tag === 'HR') return true;
+  if (el.shadowRoot) return true;
+  return isBlockElement(el);
 }
 
-function containsChildBlockTag(el: HTMLElement): boolean {
-  for (const child of Array.from(el.children)) {
-    const tag = child.tagName.toUpperCase();
-    if (
-      PREFERRED_BLOCK_TAGS.has(tag) ||
-      tag === 'DIV' ||
-      tag === 'ARTICLE' ||
-      tag === 'SECTION' ||
-      tag === 'UL' ||
-      tag === 'OL' ||
-      tag === 'TABLE'
-    ) {
-      return true;
-    }
+function isOpaqueElementTag(el: HTMLElement): boolean {
+  const tag = el.tagName.toUpperCase();
+  return (
+    SKIP_TAGS.has(tag) ||
+    MEDIA_OPAQUE_TAGS.has(tag) ||
+    TEXT_OPAQUE_TAGS.has(tag) ||
+    el.getAttribute('translate') === 'no' ||
+    el.classList.contains('notranslate')
+  );
+}
+
+function trimWhitespaceRun(nodes: ChildNode[]): ChildNode[] {
+  let start = 0;
+  let end = nodes.length - 1;
+  while (
+    start <= end &&
+    nodes[start]!.nodeType === Node.TEXT_NODE &&
+    !(nodes[start]!.nodeValue ?? '').trim()
+  ) {
+    start++;
   }
-  return false;
+  while (
+    end >= start &&
+    nodes[end]!.nodeType === Node.TEXT_NODE &&
+    !(nodes[end]!.nodeValue ?? '').trim()
+  ) {
+    end--;
+  }
+  return nodes.slice(start, end + 1);
 }
 
 let blockCounter = 0;
 
 /**
- * Extracts leaf-most semantic text blocks from a DOM subtree without overlapping ancestors,
- * skipping code/inputs/already-translated blocks and already-target-language paragraphs.
+ * Extracts unified semantic Inline Formatting Context (IFC) runs from a DOM subtree (including
+ * Open Shadow DOM web components like Reddit/YouTube):
+ * - Unifies deeply nested inline wrappers (`<div><span><span>...</span></span><a>...</a></div>`)
+ *   into 1 coherent sentence instead of shattering them into fragments.
+ * - Segments mixed block+inline containers (`<li><strong>Step 1:</strong> Install <pre>...</pre></li>`)
+ *   so direct text/inline runs are translated without touching child blocks or leaving untranslated text.
+ * - Respects Flexbox horizontal rows and CSS Grid cells so translation never alters column/cell counts.
  */
 export function extractTranslatableBlocks(
-  root: ParentNode,
+  root: ParentNode | null,
   targetLang: TargetLanguage,
-  options?: { skipAlreadyMarked?: boolean; readerFocusMode?: boolean },
+  options?: {
+    skipAlreadyMarked?: boolean;
+    readerFocusMode?: boolean;
+    claimedNodes?: WeakSet<Node>;
+  },
 ): ExtractedBlock[] {
+  if (!root) return [];
   const results: ExtractedBlock[] = [];
   const skipMarked = options?.skipAlreadyMarked ?? true;
   const readerFocusMode = options?.readerFocusMode ?? true;
+  const claimedNodes = options?.claimedNodes;
+
+  function flushInlineRun(parent: HTMLElement, rawNodes: ChildNode[]): void {
+    const slice = trimWhitespaceRun(rawNodes);
+    if (slice.length === 0) return;
+
+    if (claimedNodes && slice.some((n) => claimedNodes.has(n))) {
+      return;
+    }
+
+    // If the sole node in this run is a single non-opaque wrapper element (e.g. `<div><span>...</span></div>`
+    // or `<nav><a>Link</a></nav>`), descend into it so we avoid emitting redundant outer `<t0>` wrappers.
+    if (slice.length === 1 && slice[0]!.nodeType === Node.ELEMENT_NODE) {
+      const sole = slice[0] as HTMLElement;
+      if (
+        !shouldSkipElement(sole, readerFocusMode) &&
+        !isVisuallyHidden(sole) &&
+        !isOpaqueElementTag(sole) &&
+        sole.childNodes.length > 0 &&
+        !(skipMarked && sole.hasAttribute('data-cl-block-id'))
+      ) {
+        const innerHasBoundary = Array.from(sole.children).some((c) =>
+          isRunBoundaryElement(c as HTMLElement),
+        );
+        if (!innerHasBoundary && !sole.shadowRoot) {
+          flushInlineRun(sole, Array.from(sole.childNodes));
+          return;
+        }
+      }
+    }
+
+    if (skipMarked && parent.hasAttribute('data-cl-block-id')) {
+      return;
+    }
+
+    const serialized = serializeNodesMarkup(parent, slice);
+    if (
+      serialized.plainText.length <= MAX_SINGLE_BLOCK_LENGTH &&
+      !isNonTranslatableText(serialized.plainText) &&
+      !isAlreadyTargetLanguage(serialized.plainText, targetLang)
+    ) {
+      const { tightLayout, cleanVisual, shouldUnclamp } = classifyBlockLayout(
+        parent,
+        serialized.plainText.length,
+      );
+      const id = `cl-${++blockCounter}`;
+      results.push({
+        id,
+        element: parent,
+        nodes: slice,
+        serialized,
+        tightLayout,
+        cleanVisual,
+        shouldUnclamp,
+      });
+    }
+  }
 
   function traverse(node: Node): void {
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const el = node as HTMLElement;
 
     if (shouldSkipElement(el, readerFocusMode)) return;
-    if (skipMarked && el.hasAttribute('data-cl-block-id')) return;
     if (isVisuallyHidden(el)) return;
 
-    const tag = el.tagName.toUpperCase();
-    const isPreferred = PREFERRED_BLOCK_TAGS.has(tag);
-    const isContainerFallback =
-      CONTAINER_FALLBACK_TAGS.has(tag) &&
-      !containsChildBlockTag(el) &&
-      hasDirectMeaningfulText(el);
-
-    // If a preferred block (like <li>) nests other blocks (like <p> or nested <ul>),
-    // only translate it directly if it doesn't wrap child blocks — otherwise descend into children.
-    const isLeafPreferred = isPreferred && !containsChildBlockTag(el);
-
-    if (isLeafPreferred || isContainerFallback) {
-      const serialized = serializeBlockMarkup(el);
-      if (
-        serialized.plainText.length <= MAX_SINGLE_BLOCK_LENGTH &&
-        !isNonTranslatableText(serialized.plainText) &&
-        !isAlreadyTargetLanguage(serialized.plainText, targetLang)
-      ) {
-        const id = `cl-${++blockCounter}`;
-        results.push({ id, element: el, serialized });
-        return;
+    // Traverse Open Shadow DOM (skipping OwnRead's own overlay shadow root)
+    if (el.shadowRoot && !el.hasAttribute('data-cl-root')) {
+      for (const shadowChild of Array.from(el.shadowRoot.children)) {
+        traverse(shadowChild);
       }
     }
 
-    for (const child of Array.from(el.children)) {
-      traverse(child);
+    const elChildren = Array.from(el.children) as HTMLElement[];
+    const childNodes = Array.from(el.childNodes);
+    const { isFlexRow, isGrid } = isFlexOrGridLayout(el);
+
+    // Multi-element horizontal Flex or Grid container: each element child is an independent layout cell
+    if ((isFlexRow || isGrid) && elChildren.length > 1) {
+      let currentRun: ChildNode[] = [];
+      for (const child of childNodes) {
+        if (child.nodeType === Node.ELEMENT_NODE) {
+          flushInlineRun(el, currentRun);
+          currentRun = [];
+          traverse(child);
+        } else {
+          currentRun.push(child);
+        }
+      }
+      flushInlineRun(el, currentRun);
+      return;
     }
+
+    const hasBoundaryChild = elChildren.some((c) => isRunBoundaryElement(c));
+
+    // Pure Inline Formatting Context (IFC): unify the entire element's inline content as 1 sentence/paragraph
+    if (!hasBoundaryChild) {
+      if (skipMarked && el.hasAttribute('data-cl-block-id')) return;
+      flushInlineRun(el, childNodes);
+      return;
+    }
+
+    // Mixed container (block children + direct text/inline siblings): segment into contiguous inline runs
+    // and recursively descend into every block/skipped-boundary child without losing parent text!
+    let currentRun: ChildNode[] = [];
+    for (const child of childNodes) {
+      if (child.nodeType === Node.ELEMENT_NODE) {
+        const childEl = child as HTMLElement;
+        const tag = childEl.tagName.toUpperCase();
+        if (
+          isRunBoundaryElement(childEl) ||
+          SKIP_TAGS.has(tag) ||
+          shouldSkipElement(childEl, readerFocusMode)
+        ) {
+          flushInlineRun(el, currentRun);
+          currentRun = [];
+          if (!SKIP_TAGS.has(tag) && !shouldSkipElement(childEl, readerFocusMode)) {
+            traverse(childEl);
+          }
+        } else {
+          currentRun.push(child);
+        }
+      } else {
+        currentRun.push(child);
+      }
+    }
+    flushInlineRun(el, currentRun);
   }
 
   if (root instanceof HTMLElement) {
@@ -253,4 +582,241 @@ export function extractTranslatableBlocks(
   }
 
   return results;
+}
+
+/**
+ * Resolves the single best translatable semantic paragraph or inline run under a hovered DOM target
+ * (for Hover-to-Translate). Unifies deeply nested spans/links and isolates inline runs inside mixed
+ * containers (e.g. `<li>Text <pre>...</pre></li>`) without pulling in child `<pre>`/`<ul>` blocks.
+ */
+export function extractSingleBlockFromTarget(
+  target: EventTarget | null,
+  targetLang: TargetLanguage,
+): ExtractedBlock | null {
+  if (!target || typeof Node === 'undefined') return null;
+
+  let startEl: HTMLElement | null = null;
+  if (target instanceof HTMLElement) {
+    startEl = target;
+  } else if (target instanceof Node && target.parentElement) {
+    startEl = target.parentElement;
+  }
+  if (!startEl) return null;
+
+  if (
+    startEl.closest?.(
+      '[data-cl-root], input, textarea, select, [contenteditable="true"], [contenteditable=""], pre, code',
+    )
+  ) {
+    return null;
+  }
+
+  // Walk up to find the nearest IFC block or mixed container enclosing `startEl`
+  let candidateEl: HTMLElement | null = null;
+  let mixedRunNodes: ChildNode[] | null = null;
+  let cur: HTMLElement | null = startEl;
+  let childAnchor: Node = startEl;
+
+  for (let depth = 0; cur && depth < 8; depth++) {
+    const tag = cur.tagName.toUpperCase();
+    if (tag === 'BODY' || tag === 'HTML') break;
+    if (shouldSkipElement(cur, false)) return null;
+    if (cur.hasAttribute('data-cl-block-id')) return null;
+
+    if (!isVisuallyHidden(cur) && isBlockElement(cur)) {
+      const { isFlexRow, isGrid } = isFlexOrGridLayout(cur);
+      const elChildren = Array.from(cur.children) as HTMLElement[];
+      const hasBoundary = elChildren.some((c) => isRunBoundaryElement(c));
+
+      if ((isFlexRow || isGrid) && elChildren.length > 1) {
+        // Don't merge across multi-cell flex/grid rows; stop here if we already have an inner candidate
+        if (candidateEl) break;
+        if (childAnchor instanceof HTMLElement && childAnchor !== cur) {
+          candidateEl = childAnchor;
+          mixedRunNodes = Array.from(childAnchor.childNodes);
+        }
+        break;
+      }
+
+      if (!hasBoundary) {
+        candidateEl = cur;
+        mixedRunNodes = Array.from(cur.childNodes);
+        break;
+      }
+
+      // Mixed container: isolate ONLY the contiguous inline run containing `childAnchor`
+      const siblings = Array.from(cur.childNodes);
+      const anchorIdx = siblings.indexOf(childAnchor as ChildNode);
+      if (anchorIdx !== -1) {
+        let left = anchorIdx;
+        while (left > 0) {
+          const prev = siblings[left - 1]!;
+          if (prev.nodeType === Node.ELEMENT_NODE && isRunBoundaryElement(prev as HTMLElement)) break;
+          left--;
+        }
+        let right = anchorIdx;
+        while (right < siblings.length - 1) {
+          const next = siblings[right + 1]!;
+          if (next.nodeType === Node.ELEMENT_NODE && isRunBoundaryElement(next as HTMLElement)) break;
+          right++;
+        }
+        const runSlice = trimWhitespaceRun(siblings.slice(left, right + 1));
+        if (runSlice.length > 0) {
+          candidateEl = cur;
+          mixedRunNodes = runSlice;
+          break;
+        }
+      }
+      break;
+    }
+
+    if (!candidateEl && !isVisuallyHidden(cur) && (cur.textContent?.trim().length ?? 0) >= MIN_TEXT_LENGTH) {
+      candidateEl = cur;
+      mixedRunNodes = Array.from(cur.childNodes);
+    }
+
+    childAnchor = cur;
+    cur = cur.parentElement;
+  }
+
+  if (!candidateEl || !mixedRunNodes || mixedRunNodes.length === 0) return null;
+
+  const trimmedNodes = trimWhitespaceRun(mixedRunNodes);
+  if (trimmedNodes.length === 0) return null;
+
+  const serialized = serializeNodesMarkup(candidateEl, trimmedNodes);
+  if (
+    serialized.plainText.length > MAX_SINGLE_BLOCK_LENGTH ||
+    isNonTranslatableText(serialized.plainText) ||
+    isAlreadyTargetLanguage(serialized.plainText, targetLang)
+  ) {
+    return null;
+  }
+
+  const { tightLayout, cleanVisual, shouldUnclamp } = classifyBlockLayout(
+    candidateEl,
+    serialized.plainText.length,
+  );
+  const id = `cl-${++blockCounter}`;
+  return {
+    id,
+    element: candidateEl,
+    nodes: trimmedNodes,
+    serialized,
+    tightLayout,
+    cleanVisual,
+    shouldUnclamp,
+  };
+}
+
+/**
+ * Returns the DOM element that Hover-to-Translate would translate or restore,
+ * used to render a brief visual outline hint when holding the hover key.
+ */
+export function findHoverCandidateElement(
+  target: EventTarget | null,
+  targetLang: TargetLanguage,
+): HTMLElement | null {
+  if (!target || typeof Node === 'undefined') return null;
+  const startEl =
+    target instanceof HTMLElement
+      ? target
+      : target instanceof Node
+        ? target.parentElement
+        : null;
+  if (!startEl) return null;
+
+  const existing = startEl.closest?.('[data-cl-block-id], [data-cl-translation="done"]') as HTMLElement | null;
+  if (existing) return existing;
+
+  return extractSingleBlockFromTarget(startEl, targetLang)?.element ?? null;
+}
+
+function getVisibleCleanText(el: Element): string {
+  let out = '';
+  for (const child of Array.from(el.childNodes)) {
+    if (child.nodeType === Node.TEXT_NODE) {
+      out += child.textContent ?? '';
+    } else if (child.nodeType === Node.ELEMENT_NODE) {
+      const childEl = child as HTMLElement;
+      const tag = childEl.tagName.toUpperCase();
+      if (
+        tag === 'SCRIPT' ||
+        tag === 'STYLE' ||
+        tag === 'NOSCRIPT' ||
+        tag === 'TEMPLATE' ||
+        tag === 'OWNREAD-TR' ||
+        tag === 'OWNREAD-DOT' ||
+        childEl.hasAttribute('data-cl-translation') ||
+        childEl.hasAttribute('data-cl-root')
+      ) {
+        continue;
+      }
+      out += getVisibleCleanText(childEl);
+    }
+  }
+  return out;
+}
+
+/**
+ * Extracts clean main-body text from the active webpage (including Open Shadow DOM) for 1-click TL;DR.
+ * Skips OwnRead translation nodes, nav/footer/aside chrome, scripts, and duplicate lines.
+ */
+export function extractPageSummaryText(
+  root: ParentNode | null = typeof document !== 'undefined' ? document.body : null,
+  maxChars = 10_000,
+): string {
+  if (!root) return '';
+  const collect = (readerFocusMode: boolean): string => {
+    const pieces: string[] = [];
+    const seen = new Set<string>();
+    let totalLen = 0;
+
+    function walk(node: Node): void {
+      if (totalLen >= maxChars) return;
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const el = node as HTMLElement;
+
+      if (shouldSkipElement(el, readerFocusMode)) return;
+      if (isVisuallyHidden(el)) return;
+
+      if (el.shadowRoot && !el.hasAttribute('data-cl-root')) {
+        for (const sc of Array.from(el.shadowRoot.children)) {
+          walk(sc);
+        }
+      }
+
+      const elChildren = Array.from(el.children) as HTMLElement[];
+      const hasBoundary = elChildren.some((c) => isRunBoundaryElement(c));
+
+      if (!hasBoundary) {
+        const raw = getVisibleCleanText(el).replace(/\s+/g, ' ').trim();
+        if (raw.length >= 12 && !isNonTranslatableText(raw) && !seen.has(raw)) {
+          seen.add(raw);
+          const remaining = maxChars - totalLen;
+          pieces.push(raw.slice(0, remaining));
+          totalLen += Math.min(raw.length, remaining) + 2;
+        }
+        return;
+      }
+
+      for (const child of elChildren) {
+        walk(child);
+      }
+    }
+
+    if (root instanceof HTMLElement) {
+      walk(root);
+    } else {
+      for (const child of Array.from(root.children)) {
+        walk(child);
+      }
+    }
+
+    return pieces.join('\n\n');
+  };
+
+  const focused = collect(true);
+  if (focused.length >= 160) return focused;
+  return collect(false);
 }

@@ -1,70 +1,105 @@
 /**
- * Page-level translation layout styles injected via `chrome.scripting.insertCSS`
- * (extension origin — 100% exempt from strict website CSP headers such as Reddit, GitHub, and X).
+ * Page-level translation styles injected via `chrome.scripting.insertCSS` (and `adoptedStyleSheets`
+ * inside Open Shadow DOMs — 100% exempt from strict CSP headers on Reddit, GitHub, and X).
+ *
+ * Uses custom HTML tags (`<ownread-tr>`, `<ownread-dot>`) so website `span` / `div` / `p` / `font`
+ * CSS selectors NEVER accidentally collide with OwnRead's injected elements.
+ * Uses CSS logical properties (`*-inline-start`) + `dir="auto"` for seamless LTR & RTL support.
  */
 export const PAGE_TRANSLATION_CSS = `
-html[data-cl-mode="replace"] [data-cl-orig="true"] {
-  display: none !important;
+/* Opt-in line-clamp release ONLY for flex-height cards verified without rigid pixel height */
+html[data-cl-mode="bilingual"] [data-cl-unclamp="true"],
+[data-cl-unclamp="true"] {
+  -webkit-line-clamp: unset !important;
+  line-clamp: unset !important;
 }
 
-[data-cl-orig="true"] {
-  display: contents;
-}
-
-.cl-translation-block {
+ownread-tr.cl-tr-block {
   display: block !important;
-  margin-top: 0.45em !important;
-  margin-bottom: 0.1em !important;
-  padding-left: 0.78em !important;
-  border-left: 2px solid rgba(0, 113, 227, 0.58) !important;
+  margin-top: 0.42em !important;
+  margin-bottom: 0.14em !important;
+  padding-inline-start: 0.72em !important;
+  border-inline-start: 2px solid rgba(0, 113, 227, 0.52) !important;
+  text-indent: 0 !important;
   color: inherit;
-  opacity: 0.92;
-  font-size: 0.95em;
-  line-height: 1.68;
-  letter-spacing: -0.01em;
-  word-break: keep-all;
-  transition: border-color 150ms ease, opacity 150ms ease;
+  opacity: 0.95;
+  font-size: 0.96em;
+  line-height: 1.62;
+  overflow-wrap: break-word;
+  animation: cl-fade-in 150ms ease-out both;
+  transition: border-inline-start-color 150ms ease, opacity 150ms ease;
 }
 
-[data-cl-block-id]:hover > .cl-translation-block {
-  border-left-color: rgba(0, 113, 227, 0.92) !important;
+/* Clean typography variant for headings, centered/right-aligned text, table cells & narrow boxes */
+ownread-tr.cl-tr-block.cl-tr-clean {
+  margin-top: 0.28em !important;
+  padding-inline-start: 0 !important;
+  border-inline-start: none !important;
+  font-size: 0.92em;
+  line-height: 1.48;
+  opacity: 0.93;
+}
+
+ownread-tr.cl-tr-block:hover {
+  border-inline-start-color: rgba(0, 113, 227, 0.92) !important;
   opacity: 1;
 }
 
-html[data-cl-mode="replace"] .cl-translation-block {
-  margin-top: 0 !important;
-  margin-bottom: 0 !important;
-  padding-left: 0 !important;
-  border-left: none !important;
-  opacity: 1;
-  font-size: inherit;
-}
-
-.cl-translation-inline {
+ownread-tr.cl-tr-inline {
   display: inline !important;
-  margin-left: 0.45em !important;
-  padding-left: 0.45em !important;
-  border-left: 2px solid rgba(0, 113, 227, 0.58) !important;
+  margin-inline-start: 0.42em !important;
+  padding-inline-start: 0.42em !important;
+  border-inline-start: 1.5px solid rgba(0, 113, 227, 0.48) !important;
+  text-indent: 0 !important;
   color: inherit;
-  opacity: 0.92;
+  opacity: 0.95;
+  overflow-wrap: break-word;
+  animation: cl-fade-in 150ms ease-out both;
 }
 
-html[data-cl-mode="replace"] .cl-translation-inline {
-  margin-left: 0 !important;
-  padding-left: 0 !important;
-  border-left: none !important;
-  opacity: 1;
+ownread-tr.cl-tr-inline.cl-tr-clean {
+  margin-inline-start: 0.35em !important;
+  padding-inline-start: 0 !important;
+  border-inline-start: none !important;
 }
 
-.cl-loading-indicator {
+ownread-tr:lang(ko),
+ownread-tr:lang(ja),
+ownread-tr:lang(zh-CN),
+ownread-tr:lang(zh-TW) {
+  letter-spacing: normal;
+}
+
+ownread-tr:lang(ko) {
+  word-break: keep-all;
+}
+
+ownread-dot.cl-loading-indicator {
   display: inline-block !important;
-  margin-left: 0.5em !important;
+  margin-inline-start: 0.45em !important;
   width: 0.42em !important;
   height: 0.42em !important;
   border-radius: 9999px !important;
   background: rgba(0, 113, 227, 0.78) !important;
   vertical-align: middle !important;
   animation: cl-pulse 1.3s ease-in-out infinite !important;
+}
+
+[data-cl-hover-hint="true"] {
+  outline: 1.5px dashed rgba(0, 113, 227, 0.58) !important;
+  outline-offset: 3px !important;
+  border-radius: 4px !important;
+}
+
+@keyframes cl-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 0.95;
+    transform: translateY(0);
+  }
 }
 
 @keyframes cl-pulse {

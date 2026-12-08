@@ -133,6 +133,8 @@ describe('LosslessPageRenderer (zero in-DOM button pollution)', () => {
     expect(blocks).toHaveLength(1);
     const block = blocks[0]!;
 
+    const p = document.getElementById('target')!;
+    const origStrong = Array.from(p.children).find((c) => c.tagName === 'STRONG')!;
     const renderer = new LosslessPageRenderer(document);
     renderer.setDisplayMode('bilingual');
     renderer.markLoading(block);
@@ -141,9 +143,11 @@ describe('LosslessPageRenderer (zero in-DOM button pollution)', () => {
       '안녕 <t0>세상</t0>, 이 문단은 플로팅 정밀 다듬기 대상이 될 만큼 충분히 깁니다.',
     );
 
-    const p = document.getElementById('target')!;
-    expect(p.querySelector('[data-cl-orig="true"] strong')?.textContent).toBe('world');
-    expect(p.querySelector('[data-cl-translation="done"] strong')?.textContent).toBe('세상');
+    // Zero-reparent invariant: original <strong> stays a direct child of <p> (no origWrapper!)
+    expect(p.querySelector('[data-cl-orig]')).toBeNull();
+    expect(origStrong.parentNode).toBe(p);
+    expect(origStrong.textContent).toBe('world');
+    expect(p.querySelector('ownread-tr[data-cl-translation="done"] strong')?.textContent).toBe('세상');
     // Crucial UX invariant: ZERO <button> elements injected inside article text flow
     expect(p.querySelector('button')).toBeNull();
 
@@ -162,12 +166,17 @@ describe('LosslessPageRenderer (zero in-DOM button pollution)', () => {
     expect(renderer.getPolishableBlock(block.id)?.polished).toBe(true);
     expect(p.querySelector('button')).toBeNull();
 
+    // Switching to replace mode mutates live original <strong> in-place (zero cloning!)
     renderer.setDisplayMode('replace');
     expect(document.documentElement.getAttribute('data-cl-mode')).toBe('replace');
+    expect(p.querySelector('ownread-tr')).toBeNull();
+    expect(origStrong.parentNode).toBe(p);
+    expect(origStrong.textContent).toBe('세상');
 
     renderer.restoreAll();
     expect(p.querySelector('[data-cl-orig]')).toBeNull();
     expect(p.querySelector('[data-cl-translation]')).toBeNull();
+    expect(origStrong.parentNode).toBe(p);
     expect(p.innerHTML).toBe(
       'Hello <strong>world</strong>, this paragraph is long enough to be eligible for floating Shadow DOM polish.',
     );
