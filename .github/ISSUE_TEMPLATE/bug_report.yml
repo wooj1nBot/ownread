@@ -1,0 +1,51 @@
+name: Bug report
+description: Something is broken or a page renders incorrectly after translation
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve OwnRead! Please **never paste API keys** in issues.
+  - type: input
+    id: url
+    attributes:
+      label: Page URL
+      description: The page where it happened (if public).
+      placeholder: https://github.com/...
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Display mode
+      options:
+        - Bilingual
+        - Replace
+        - Hover-to-translate / selection
+        - Not translation related
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Provider
+      options:
+        - Google Gemini
+        - OpenAI
+        - Anthropic Claude
+        - OpenAI-compatible / local (Ollama, LM Studio, OpenRouter, …)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you expect, and what did you see instead? Screenshots help a lot.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Browser & OwnRead version
+      placeholder: Chrome 143 · OwnRead 1.2.1
+    validations:
+      required: true
