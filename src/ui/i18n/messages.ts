@@ -14,7 +14,20 @@ export function formatErrorCodeMessage(
   code?: ProviderErrorCode,
   rawMessage?: string,
 ): string {
+  if (rawMessage === 'SUMMARY_TOO_SHORT') {
+    return t(
+      lang,
+      '이 페이지에는 요약할 본문 텍스트가 충분하지 않습니다.',
+      'Not enough readable article text on this page to summarize.',
+    );
+  }
   switch (code) {
+    case 'NO_PROVIDER':
+      return t(
+        lang,
+        '아직 AI 제공사가 연결되지 않았습니다. 초기 설정을 먼저 완료해 주세요.',
+        'No AI provider is configured yet. Please complete setup first.',
+      );
     case 'INVALID_KEY':
       return t(
         lang,
@@ -69,4 +82,23 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+/**
+ * Returns OS-native keyboard shortcut glyphs:
+ * - `toggle`: `⌥T` on macOS, `Alt+T` elsewhere
+ * - `mode`: `⌥⇧T` on macOS, `Alt+Shift+T` elsewhere
+ * - `hover`: `⌥` on macOS, `Ctrl` elsewhere (zero browser-menu conflict on Windows/Linux)
+ */
+export function getShortcutLabel(kind: 'toggle' | 'mode' | 'hover' = 'toggle'): string {
+  const isMac =
+    typeof navigator !== 'undefined' &&
+    /mac|iphone|ipad|ipod/i.test(`${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`);
+  if (kind === 'mode') {
+    return isMac ? '⌥⇧T' : 'Alt+Shift+T';
+  }
+  if (kind === 'hover') {
+    return isMac ? '⌥' : 'Ctrl';
+  }
+  return isMac ? '⌥T' : 'Alt+T';
 }

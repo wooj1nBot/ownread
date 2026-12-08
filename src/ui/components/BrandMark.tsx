@@ -91,11 +91,34 @@ export const ProviderLogo: React.FC<{ provider: ProviderId; size?: number }> = (
         viewBox="0 0 24 24"
         width={size}
         height={size}
-        fill="#1D1D1F"
+        fill="currentColor"
         fillRule="evenodd"
+        className="text-label"
         aria-hidden="true"
       >
         <path d={OPENAI_PATH} />
+      </svg>
+    );
+  }
+
+  if (provider === 'custom') {
+    return (
+      <svg
+        viewBox="0 0 24 24"
+        width={size}
+        height={size}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        className="text-sys-blue"
+        aria-hidden="true"
+      >
+        <rect x="3" y="4" width="18" height="6" rx="2" />
+        <rect x="3" y="14" width="18" height="6" rx="2" />
+        <circle cx="7" cy="7" r="1" fill="currentColor" stroke="none" />
+        <circle cx="7" cy="17" r="1" fill="currentColor" stroke="none" />
       </svg>
     );
   }

@@ -1,10 +1,17 @@
 import React from 'react';
-import type { BudgetCheckResult, SubscriptionPlanId, UiLanguage, UsageLedger } from '@/core/types';
+import type {
+  BudgetCheckResult,
+  ProviderId,
+  SubscriptionPlanId,
+  UiLanguage,
+  UsageLedger,
+} from '@/core/types';
 import { formatUsd, t, tf } from '@/ui/i18n/messages';
 
 interface BudgetBarProps {
   budget: BudgetCheckResult;
   ledger: UsageLedger;
+  provider: ProviderId | null;
   subscriptionPlan: SubscriptionPlanId | null;
   lang: UiLanguage;
   compact?: boolean;
@@ -13,11 +20,12 @@ interface BudgetBarProps {
 export const BudgetBar: React.FC<BudgetBarProps> = ({
   budget,
   ledger,
+  provider,
   subscriptionPlan,
   lang,
   compact = false,
 }) => {
-  const isFreePlan = subscriptionPlan === 'gemini-free';
+  const isFreePlan = provider === 'gemini' && subscriptionPlan === 'gemini-free';
 
   if (isFreePlan) {
     return (
@@ -64,7 +72,7 @@ export const BudgetBar: React.FC<BudgetBarProps> = ({
       </div>
 
       {budget.limitUsd > 0 && (
-        <div className="h-[4px] w-full overflow-hidden rounded-full bg-black/[0.08]">
+        <div className="h-[4px] w-full overflow-hidden rounded-full bg-track">
           <div
             className={`h-full rounded-full transition-all duration-300 ${barColor}`}
             style={{ width: `${Math.min(100, budget.percentUsed)}%` }}

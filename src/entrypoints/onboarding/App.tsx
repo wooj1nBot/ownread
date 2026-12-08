@@ -31,6 +31,7 @@ import { MacSelect } from '@/ui/components/MacSelect';
 import {
   formatErrorCodeMessage,
   formatUsd,
+  getShortcutLabel,
   t,
   tf,
   UI_LANGUAGE_OPTIONS,
@@ -209,6 +210,13 @@ export const OnboardingApp: React.FC = () => {
 
   const keyCheck = useMemo(() => validateApiKeyInput(apiKey, null), [apiKey]);
   const effectiveProvider: ProviderId = keyCheck.provider ?? selectedPlan.provider;
+  const effectivePlan: SubscriptionPlanGuide = useMemo(() => {
+    if (effectiveProvider === selectedPlan.provider) return selectedPlan;
+    const matched = SUBSCRIPTION_PLANS.find(
+      (p) => p.provider === effectiveProvider && p.id !== 'gemini-free',
+    );
+    return matched ?? selectedPlan;
+  }, [effectiveProvider, selectedPlan]);
   const articleCost = estimateArticleCostUsd(effectiveProvider, qualityTier);
 
   const openPlan = (planId: SubscriptionPlanId) => {
@@ -254,7 +262,8 @@ export const OnboardingApp: React.FC = () => {
           model,
           latencyMs: 0,
           errorCode: 'UNKNOWN',
-          errorMessage: pingRes?.error ?? 'Failed to test API key',
+          errorMessage:
+            pingRes?.error ?? t(lang, 'API 키 연결 테스트에 실패했습니다.', 'Failed to test API key.'),
         });
         return;
       }
@@ -262,19 +271,28 @@ export const OnboardingApp: React.FC = () => {
       setPingResult(result);
 
       if (result.ok) {
+        // Never save gemini-free / $0 budget if the pasted key belongs to a different paid provider
+        const syncedBudget =
+          effectivePlan.id !== selectedPlan.id && monthlyBudgetUsd === 0
+            ? effectivePlan.defaultSafeBudgetUsd
+            : monthlyBudgetUsd;
         await chrome.runtime.sendMessage({
           type: 'SAVE_SETTINGS',
           patch: {
             provider,
             apiKeys: { [provider]: cleaned },
-            subscriptionPlan: selectedPlan.id,
+            subscriptionPlan: effectivePlan.id,
             qualityTier,
-            monthlyBudgetUsd,
+            monthlyBudgetUsd: syncedBudget,
             budgetHardStop: true,
             onboardingCompleted: true,
             uiLang: lang,
           },
         });
+        if (effectivePlan.id !== selectedPlan.id) {
+          setSelectedPlanId(effectivePlan.id);
+          setMonthlyBudgetUsd(syncedBudget);
+        }
         setSavedSuccess(true);
       }
     } finally {
@@ -299,7 +317,7 @@ export const OnboardingApp: React.FC = () => {
         setLiveTranslation(res.translatedText);
         if (previewMode === 'original') setPreviewMode('bilingual');
       } else {
-        setLiveError(res?.error ?? 'Translation failed');
+        setLiveError(res?.error ?? t(lang, '번역 테스트에 실패했습니다.', 'Translation failed.'));
       }
     } catch (err) {
       setLiveError((err as Error).message);
@@ -315,7 +333,7 @@ export const OnboardingApp: React.FC = () => {
       {/* macOS Native Setup Window */}
       <div className="mac-window grid w-full max-w-[880px] overflow-hidden rounded-[20px] md:min-h-[540px] md:grid-cols-[410px_1fr]">
         {/* Left Setup Pane */}
-        <section className="flex flex-col justify-between bg-surface p-7 md:border-r md:border-black/[0.07]">
+        <section className="flex flex-col justify-between bg-surface p-7 md:border-r md:border-line">
           <div>
             {/* Compact Top Utility Row */}
             <div className="flex items-center justify-between">
@@ -353,17 +371,17 @@ export const OnboardingApp: React.FC = () => {
                 </p>
 
                 {/* macOS Grouped Inset Selector */}
-                <div className="mt-6 overflow-hidden rounded-[12px] bg-[#F5F5F7] p-1">
-                  <div className="divide-y divide-black/[0.05] overflow-hidden rounded-[9px] bg-white shadow-[0_0_0_0.5px_rgba(0,0,0,0.06)]">
+                <div className="mt-6 overflow-hidden rounded-[12px] bg-grouped p-1">
+                  <div className="divide-y divide-line overflow-hidden rounded-[9px] bg-surface ring-1 ring-line">
                     {PROVIDER_CARDS.map((card) => (
                       <button
                         key={card.provider}
                         type="button"
                         onClick={() => openPlan(card.defaultPlan)}
-                        className="group flex w-full items-center justify-between gap-3 px-3.5 py-3.5 text-left transition hover:bg-[#F5F5F7]/70"
+                        className="group flex w-full items-center justify-between gap-3 px-3.5 py-3.5 text-left transition hover:bg-well"
                       >
                         <div className="flex items-center gap-3">
-                          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[9px] bg-[#F5F5F7]">
+                          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[9px] bg-grouped">
                             <ProviderLogo provider={card.provider} size={19} />
                           </div>
                           <div>
@@ -410,7 +428,7 @@ export const OnboardingApp: React.FC = () => {
                 </button>
 
                 <div className="mt-3 flex items-center gap-2.5">
-                  <div className="flex h-8 w-8 items-center justify-center rounded-[8px] bg-[#F5F5F7]">
+                  <div className="flex h-8 w-8 items-center justify-center rounded-[8px] bg-grouped">
                     <ProviderLogo provider={effectiveProvider} size={17} />
                   </div>
                   <div>
@@ -420,7 +438,7 @@ export const OnboardingApp: React.FC = () => {
                     <p className="text-[11.5px] text-label-secondary">
                       {tf(lang, 'articleCostEstimate', {
                         model: DEFAULT_MODELS[effectiveProvider][qualityTier],
-                        cost: selectedPlan.id === 'gemini-free' ? '$0' : formatUsd(articleCost),
+                        cost: effectivePlan.id === 'gemini-free' ? '$0' : formatUsd(articleCost),
                       })}
                     </p>
                   </div>
@@ -447,13 +465,13 @@ export const OnboardingApp: React.FC = () => {
                 )}
 
                 {/* macOS Inset Grouped Links */}
-                <div className="mt-4 divide-y divide-black/[0.06] overflow-hidden rounded-[11px] bg-[#F5F5F7]">
+                <div className="mt-4 divide-y divide-line overflow-hidden rounded-[11px] bg-grouped">
                   {selectedPlan.claimUrl && (
                     <a
                       href={selectedPlan.claimUrl}
                       target="_blank"
                       rel="noreferrer"
-                      className="flex items-center justify-between px-3.5 py-2.5 text-[12.5px] transition hover:bg-black/[0.03]"
+                      className="flex items-center justify-between px-3.5 py-2.5 text-[12.5px] transition hover:bg-well"
                     >
                       <span className="font-medium text-label">
                         {t(lang, '1. 월 크레딧 수령', '1. Claim monthly credits')}
@@ -468,7 +486,7 @@ export const OnboardingApp: React.FC = () => {
                     href={selectedPlan.apiKeyUrl}
                     target="_blank"
                     rel="noreferrer"
-                    className="flex items-center justify-between px-3.5 py-2.5 text-[12.5px] transition hover:bg-black/[0.03]"
+                    className="flex items-center justify-between px-3.5 py-2.5 text-[12.5px] transition hover:bg-well"
                   >
                     <span className="font-medium text-label">
                       {selectedPlan.claimUrl
@@ -576,14 +594,27 @@ export const OnboardingApp: React.FC = () => {
                 )}
 
                 {savedSuccess && pingResult?.ok && (
-                  <div className="mt-3 flex items-center justify-between rounded-[9px] bg-sys-green-soft px-3 py-2 text-[12px] text-sys-green">
-                    <span className="inline-flex items-center gap-1.5 font-medium">
-                      <Check className="h-3.5 w-3.5 stroke-[2.5]" />
-                      {t(lang, '준비되었습니다 (단축키 ⌥T)', 'Ready to use (Alt+T)')}
+                  <div className="mt-3 flex items-center justify-between gap-2 rounded-[9px] bg-sys-green-soft px-3 py-2 text-[12px] text-sys-green">
+                    <span className="inline-flex min-w-0 items-center gap-1.5 font-medium">
+                      <Check className="h-3.5 w-3.5 shrink-0 stroke-[2.5]" />
+                      <span className="truncate">
+                        {tf(lang, 'readyWithShortcut', {
+                          shortcut: getShortcutLabel('toggle'),
+                        })}
+                      </span>
                     </span>
-                    <span className="tabular-nums font-mono text-[11px] opacity-80">
-                      {pingResult.latencyMs}ms
-                    </span>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className="tabular-nums font-mono text-[11px] opacity-80">
+                        {pingResult.latencyMs}ms
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => window.close()}
+                        className="rounded-[6px] bg-sys-green/15 px-2 py-0.5 text-[11px] font-semibold text-sys-green transition hover:bg-sys-green/25"
+                      >
+                        {t(lang, '이 탭 닫기', 'Close tab')}
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -604,14 +635,14 @@ export const OnboardingApp: React.FC = () => {
         </section>
 
         {/* Right Interactive Mini-Safari Preview Stage */}
-        <aside className="flex flex-col justify-center bg-[#F2F2F5] p-6 md:p-8">
-          <div className="mac-card overflow-hidden rounded-[13px] bg-white">
+        <aside className="flex flex-col justify-center bg-stage p-6 md:p-8">
+          <div className="mac-card overflow-hidden rounded-[13px]">
             {/* Minimal Safari-like Chrome */}
-            <div className="flex items-center justify-between gap-2 border-b border-black/[0.06] bg-[#FAFAFC] px-3.5 py-2.5">
+            <div className="flex items-center justify-between gap-2 border-b border-line bg-chrome px-3.5 py-2.5">
               <div className="flex items-center gap-1.5">
-                <span className="h-2.5 w-2.5 rounded-full bg-black/[0.11]" />
-                <span className="h-2.5 w-2.5 rounded-full bg-black/[0.11]" />
-                <span className="h-2.5 w-2.5 rounded-full bg-black/[0.11]" />
+                <span className="h-2.5 w-2.5 rounded-full bg-track" />
+                <span className="h-2.5 w-2.5 rounded-full bg-track" />
+                <span className="h-2.5 w-2.5 rounded-full bg-track" />
               </div>
 
               <div className="mac-segmented inline-grid grid-cols-3 text-[11px]">
@@ -695,7 +726,7 @@ export const OnboardingApp: React.FC = () => {
             </article>
 
             {/* Preview Footer: unlocks real live API test once connected */}
-            <div className="flex items-center justify-between border-t border-black/[0.06] bg-[#FAFAFC] px-4 py-2.5 text-[11px]">
+            <div className="flex items-center justify-between border-t border-line bg-chrome px-4 py-2.5 text-[11px]">
               <span className="text-label-tertiary">
                 {liveTranslation
                   ? t(lang, '실제 연결된 API 응답입니다', 'Translated live via your API')
