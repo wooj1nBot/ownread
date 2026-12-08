@@ -1,0 +1,16 @@
+{
+  "ownread-safety-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ../tools/agent-hooks/pre_tool_use.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

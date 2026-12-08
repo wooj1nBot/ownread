@@ -29,9 +29,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck & Unit Tests
+      - name: Verify (Typecheck, Lint, Harness, Unit Tests)
         run: |
           pnpm typecheck
+          pnpm lint
+          pnpm harness:lint
           pnpm test
 
       - name: Build Chrome & Firefox ZIP bundles

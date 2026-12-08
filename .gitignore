@@ -13,3 +13,7 @@ dist/
 # Generated benchmark outputs
 benchmarks/results/*.json
 benchmarks/results/*.md
+
+# Python bytecode caches (harness & hook scripts)
+__pycache__/
+*.py[cod]

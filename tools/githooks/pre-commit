@@ -1,0 +1,10 @@
+#!/bin/bash
+# 커밋 직전 스테이징된 파일과 diff를 검사해 .env 파일 및 실제 API 키 유출을 차단한다(fail-closed).
+set -eu
+hooks_dir=$(cd "$(dirname "$0")" && pwd)
+guard="$hooks_dir/../agent-hooks/secret_guard.py"
+if [ ! -f "$guard" ]; then
+  echo "BLOCKED: pre-commit 시크릿 가드($guard)를 찾을 수 없어 커밋을 차단합니다(fail-closed)." >&2
+  exit 1
+fi
+exec python3 "$guard" --check-staged "$(pwd)"

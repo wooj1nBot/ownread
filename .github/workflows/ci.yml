@@ -33,8 +33,16 @@ jobs:
       - name: Typecheck
         run: pnpm typecheck
 
+      - name: Lint
+        run: pnpm lint
+
+      - name: Harness lint
+        run: pnpm harness:lint
+
       - name: Run unit tests
         run: pnpm test
 
-      - name: Build production extension
-        run: pnpm build
+      - name: Build production extension (Chrome & Firefox)
+        run: |
+          pnpm build
+          pnpm build:firefox
