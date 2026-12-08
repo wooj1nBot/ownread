@@ -1,8 +1,7 @@
 import type { TargetLanguage } from '../types';
 import {
-  MEDIA_OPAQUE_TAGS,
+  isHiddenInlineHelper,
   serializeNodesMarkup,
-  TEXT_OPAQUE_TAGS,
   type SerializedBlock,
 } from './inline-markup';
 
@@ -18,6 +17,8 @@ export interface ExtractedBlock {
   cleanVisual: boolean;
   /** True when the block uses `-webkit-line-clamp` without a rigid pixel height (safe to unclamp in bilingual) */
   shouldUnclamp: boolean;
+  /** Element whose `-webkit-line-clamp` must be released in Bilingual mode (self or clamp-only ancestor) */
+  unclampEl?: HTMLElement;
 }
 
 const SKIP_TAGS = new Set([
@@ -113,25 +114,31 @@ const HEADING_OR_CLEAN_TAGS = new Set([
   'LABEL',
 ]);
 
-const READER_CHROME_TAGS = new Set(['NAV', 'FOOTER', 'ASIDE', 'BUTTON']);
+const PARAGRAPH_LIKE_TAGS = new Set([
+  'P',
+  'H1',
+  'H2',
+  'H3',
+  'H4',
+  'H5',
+  'H6',
+  'LI',
+  'BLOCKQUOTE',
+  'DD',
+  'FIGCAPTION',
+  'TD',
+  'TH',
+]);
+
+const READER_CHROME_TAGS = new Set(['NAV', 'FOOTER', 'ASIDE']);
 const READER_CHROME_ROLES = new Set([
   'navigation',
   'contentinfo',
   'complementary',
-  'banner',
-  'button',
-  'tab',
-  'tablist',
-  'menu',
   'menubar',
-  'menuitem',
-  'menuitemcheckbox',
-  'menuitemradio',
+  'menu',
   'toolbar',
-  'switch',
-  'option',
-  'progressbar',
-  'slider',
+  'tablist',
 ]);
 
 const TIGHT_UI_ROLES = new Set([
@@ -186,16 +193,16 @@ export function isBlockElement(el: HTMLElement): boolean {
   return BLOCK_LEVEL_TAGS.has(el.tagName.toUpperCase());
 }
 
-export function isFlexOrGridLayout(el: HTMLElement): { isFlexRow: boolean; isGrid: boolean } {
+export function isFlexOrGridLayout(el: HTMLElement): { isFlexRow: boolean; isGrid: boolean; isFlex: boolean } {
   const disp = getComputedDisplay(el);
   if (disp === 'grid' || disp === 'inline-grid') {
-    return { isFlexRow: false, isGrid: true };
+    return { isFlexRow: false, isGrid: true, isFlex: false };
   }
   if (disp === 'flex' || disp === 'inline-flex') {
     const dir = getStyleValue(el, 'flexDirection') || 'row';
-    return { isFlexRow: !dir.startsWith('column'), isGrid: false };
+    return { isFlexRow: !dir.startsWith('column'), isGrid: false, isFlex: true };
   }
-  return { isFlexRow: false, isGrid: false };
+  return { isFlexRow: false, isGrid: false, isFlex: false };
 }
 
 function getLineClampCount(el: HTMLElement): number {
@@ -206,39 +213,116 @@ function getLineClampCount(el: HTMLElement): number {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+const CONTROL_SELECTOR =
+  'button, [role="button"], [role="tab"], [role="menuitem"], [role="option"], [role="switch"], summary';
+
+function isSingleLineBox(el: HTMLElement): boolean {
+  try {
+    const h = el.clientHeight;
+    if (!h) return false;
+    const cs = window.getComputedStyle(el);
+    let lh = Number.parseFloat(cs.lineHeight);
+    if (!Number.isFinite(lh)) lh = Number.parseFloat(cs.fontSize) * 1.25;
+    return Number.isFinite(lh) && lh > 0 && h <= lh * 1.6;
+  } catch {
+    return false;
+  }
+}
+
 export function classifyBlockLayout(
   el: HTMLElement,
   plainTextLength: number,
-): { tightLayout: boolean; cleanVisual: boolean; shouldUnclamp: boolean } {
+  runNodes?: ChildNode[],
+): { tightLayout: boolean; cleanVisual: boolean; shouldUnclamp: boolean; unclampEl?: HTMLElement } {
   const tag = el.tagName.toUpperCase();
   const role = el.getAttribute('role')?.trim().toLowerCase() ?? '';
   const disp = getComputedDisplay(el);
   const ws = getStyleValue(el, 'whiteSpace');
   const to = getStyleValue(el, 'textOverflow');
   const ov = getStyleValue(el, 'overflow') || getStyleValue(el, 'overflowY');
-  const h = getStyleValue(el, 'height');
+  // NOTE: computed `height` is ALWAYS a resolved pixel value in real browsers, so only the authored
+  // inline height and computed `max-height` (which stays `none` unless authored) are trustworthy.
+  const inlineH = el.style ? String(el.style.height ?? '').trim().toLowerCase() : '';
   const maxH = getStyleValue(el, 'maxHeight');
   const align = getStyleValue(el, 'textAlign');
   const clampCount = getLineClampCount(el);
 
   const hasExplicitHeight = Boolean(
-    (h && h !== 'auto' && h !== 'none' && h !== 'fit-content' && h !== 'min-content' && h !== 'max-content') ||
+    (inlineH && inlineH !== 'auto' && !inlineH.includes('content')) ||
       (maxH && maxH !== 'none'),
   );
-  const shouldUnclamp = clampCount > 0 && !hasExplicitHeight;
+  const shouldUnclampSelf = clampCount > 0 && !hasExplicitHeight;
+  const clipsOverflow = ov === 'hidden' || ov === 'clip';
+
+  // Ancestor clipping (Reddit `.line-clamp-3 > p`, card previews with max-height): a translation
+  // appended inside would be cut off, so release a clamp-only ancestor or swap text in place.
+  let unclampEl: HTMLElement | undefined = shouldUnclampSelf ? el : undefined;
+  let ancestorClips = false;
+  {
+    let anc: HTMLElement | null = el.parentElement;
+    for (let depth = 0; anc && depth < 3; depth++) {
+      const ancClamp = getLineClampCount(anc);
+      const ancMaxH = getStyleValue(anc, 'maxHeight');
+      const ancOv = getStyleValue(anc, 'overflow') || getStyleValue(anc, 'overflowY');
+      const ancInlineH = anc.style ? String(anc.style.height ?? '').trim() : '';
+      const ancFixed = (ancMaxH && ancMaxH !== 'none') || (ancInlineH && ancInlineH !== 'auto');
+      if (ancClamp > 0) {
+        if (ancFixed) ancestorClips = true;
+        else unclampEl ??= anc;
+        break;
+      }
+      if ((ancOv === 'hidden' || ancOv === 'clip') && ancFixed) {
+        ancestorClips = true;
+        break;
+      }
+      anc = anc.parentElement;
+    }
+  }
+  const shouldUnclamp = Boolean(unclampEl);
+
+  // Layout parent (slotted elements are laid out by their <slot>'s parent inside the Shadow tree)
+  const layoutParent = (el.assignedSlot?.parentElement ?? el.parentElement) as HTMLElement | null;
+  const parentLayout = layoutParent ? isFlexOrGridLayout(layoutParent) : null;
+  const isShortFlexRowItem =
+    Boolean(parentLayout && (parentLayout.isFlexRow || parentLayout.isGrid)) &&
+    !PARAGRAPH_LIKE_TAGS.has(tag) &&
+    plainTextLength < 40;
 
   let tightLayout = false;
-  if (tag === 'BUTTON' || TIGHT_UI_ROLES.has(role) || el.closest('button')) {
+  if (tag === 'BUTTON' || TIGHT_UI_ROLES.has(role) || el.closest(CONTROL_SELECTOR)) {
     tightLayout = true;
   } else if (ws === 'nowrap' || ws === 'pre' || to === 'ellipsis') {
     tightLayout = true;
-  } else if ((ov === 'hidden' || ov === 'clip') && hasExplicitHeight && clampCount === 0) {
+  } else if (ancestorClips) {
+    tightLayout = true;
+  } else if (isShortFlexRowItem) {
+    // Short meta text inside a horizontal row ("opened 4h ago", badges, credit bars): stacking a
+    // translation underneath would break row alignment, so swap in place.
+    tightLayout = true;
+  } else if (plainTextLength < 20 && !/^H[1-6]$/.test(tag)) {
+    // Tiny labels (sidebar links "Readme", bylines, chips): a stacked second line doubles their height
+    // for no reading benefit, so swap in place even in Bilingual mode.
+    tightLayout = true;
+  } else if (clipsOverflow && clampCount === 0 && (hasExplicitHeight || isSingleLineBox(el))) {
     tightLayout = true;
   } else if (
     (disp === 'inline-flex' || (disp === 'flex' && isFlexOrGridLayout(el).isFlexRow)) &&
     plainTextLength < 36
   ) {
     tightLayout = true;
+  } else if (disp === 'flex' || disp === 'inline-flex' || disp === 'grid' || disp === 'inline-grid') {
+    // Direct text inside a flex/grid container is an anonymous item: a new <ownread-tr> would become an
+    // extra flex item / grid cell and break the row, so swap text in place instead.
+    tightLayout = true;
+  } else if (el.shadowRoot) {
+    // Un-slotted light-DOM children of a Shadow host are never rendered
+    tightLayout = true;
+  } else if (runNodes && runNodes.length === 1 && runNodes[0]!.nodeType === Node.ELEMENT_NODE) {
+    // Run made of a single control-like inline element (icon button, badge link)
+    const only = runNodes[0] as HTMLElement;
+    if (only.matches?.(CONTROL_SELECTOR) || getStyleValue(only, 'whiteSpace') === 'nowrap') {
+      tightLayout = true;
+    }
   }
 
   let rectWidth = 0;
@@ -256,7 +340,7 @@ export function classifyBlockLayout(
     plainTextLength < 28 ||
     (rectWidth > 0 && rectWidth < 220);
 
-  return { tightLayout, cleanVisual, shouldUnclamp };
+  return { tightLayout, cleanVisual, shouldUnclamp, unclampEl };
 }
 
 function isEditableAttr(el: HTMLElement): boolean {
@@ -285,10 +369,9 @@ export function shouldSkipElement(el: HTMLElement, readerFocusMode = false): boo
   if (upperTag === 'OWNREAD-TR' || upperTag === 'OWNREAD-DOT') return true;
   if (readerFocusMode) {
     if (READER_CHROME_TAGS.has(upperTag)) return true;
-    if (upperTag === 'HEADER' && !el.closest('article, main')) return true;
     const role = el.getAttribute('role')?.trim().toLowerCase();
     if (role && READER_CHROME_ROLES.has(role)) return true;
-    if (isStickyTopChrome(el)) return true;
+    if (upperTag === 'HEADER' && isStickyTopChrome(el)) return true;
   }
   if (isEditableAttr(el)) return true;
   if (el.getAttribute('translate') === 'no' || el.classList.contains('notranslate')) return true;
@@ -383,22 +466,101 @@ export function isAlreadyTargetLanguage(text: string, targetLang: TargetLanguage
   return false;
 }
 
-function isRunBoundaryElement(el: HTMLElement): boolean {
-  const tag = el.tagName.toUpperCase();
-  if (tag === 'PRE' || tag === 'TABLE' || tag === 'HR') return true;
-  if (el.shadowRoot) return true;
-  return isBlockElement(el);
+/**
+ * Run boundary = anything that establishes its own block box in the rendered layout. Besides
+ * block-level `display`, this includes inline / `display: contents` / unknown custom elements
+ * (GitHub `<react-app>`, Reddit `<faceplate-tracker>`, card links `<a><h3/><p/></a>`) that WRAP
+ * block-level descendants — browsers split those into anonymous block boxes, so merging them into
+ * one inline sentence would glue whole page sections together.
+ */
+function createBoundaryChecker(): (el: HTMLElement) => boolean {
+  const cache = new WeakMap<HTMLElement, boolean>();
+  const hasBlockDescendant = (el: HTMLElement, depth: number): boolean => {
+    if (depth > 24) return false;
+    const kids: Element[] = Array.from(el.children);
+    if (el.shadowRoot) kids.push(...Array.from(el.shadowRoot.children));
+    for (const k of kids) {
+      const kid = k as HTMLElement;
+      const tag = kid.tagName.toUpperCase();
+      if (tag === 'OWNREAD-TR' || tag === 'OWNREAD-DOT' || tag === 'SLOT') continue;
+      if (SKIP_TAGS.has(tag) && tag !== 'PRE') continue;
+      if (isBoundary(kid, depth + 1)) return true;
+    }
+    return false;
+  };
+  const isBoundary = (el: HTMLElement, depth = 0): boolean => {
+    const cached = cache.get(el);
+    if (cached !== undefined) return cached;
+    const tag = el.tagName.toUpperCase();
+    let result: boolean;
+    if (tag === 'PRE' || tag === 'TABLE' || tag === 'HR') {
+      result = true;
+    } else if (isBlockElement(el)) {
+      result = true;
+    } else {
+      result = hasBlockDescendant(el, depth);
+    }
+    cache.set(el, result);
+    return result;
+  };
+  return (el: HTMLElement) => isBoundary(el, 0);
 }
 
-function isOpaqueElementTag(el: HTMLElement): boolean {
-  const tag = el.tagName.toUpperCase();
-  return (
-    SKIP_TAGS.has(tag) ||
-    MEDIA_OPAQUE_TAGS.has(tag) ||
-    TEXT_OPAQUE_TAGS.has(tag) ||
-    el.getAttribute('translate') === 'no' ||
-    el.classList.contains('notranslate')
+let defaultBoundaryChecker: ((el: HTMLElement) => boolean) | null = null;
+
+function isRunBoundaryElement(el: HTMLElement): boolean {
+  // Short-lived checker per call site (layout may change between scans)
+  defaultBoundaryChecker ??= createBoundaryChecker();
+  return defaultBoundaryChecker(el);
+}
+
+function resetBoundaryCache(): void {
+  defaultBoundaryChecker = createBoundaryChecker();
+}
+
+/**
+ * Code-like single tokens (file names, paths, versions, handles): `.github/workflows`, `README.md`,
+ * `v1.2.0`, `wooj1nBot`, `snake_case`, `camelCase`.
+ */
+export function isCodeLikeToken(text: string): boolean {
+  const t = text.trim();
+  if (!t || /\s/.test(t)) return false;
+  if (/[._/\\@#:]/.test(t.replace(/[.:!?]$/, ''))) return true;
+  if (/\d/.test(t) && /[A-Za-z]/.test(t)) return true;
+  if (/[a-z][A-Z]/.test(t)) return true;
+  return false;
+}
+
+/**
+ * Link whose visible single-token text is literally its URL's last path segment
+ * (GitHub file/folder rows, usernames, repo names, topic chips): identifiers, not prose.
+ */
+function isIdentifierLink(nodes: ChildNode[], plainText: string): boolean {
+  const t = plainText.trim();
+  if (!t || /\s/.test(t)) return false;
+  let anchor: HTMLAnchorElement | null = null;
+  const meaningful = nodes.filter(
+    (n) => !(n.nodeType === Node.TEXT_NODE && !(n.nodeValue ?? '').trim()),
   );
+  if (meaningful.length === 1 && meaningful[0]!.nodeType === Node.ELEMENT_NODE) {
+    const el = meaningful[0] as HTMLElement;
+    anchor = (el.tagName === 'A' ? el : el.querySelector?.('a')) as HTMLAnchorElement | null;
+  }
+  if (!anchor) {
+    const first = meaningful[0];
+    const parentA = (first?.parentElement ?? null)?.closest?.('a') as HTMLAnchorElement | null;
+    anchor = parentA;
+  }
+  const href = anchor?.getAttribute('href');
+  if (!href) return false;
+  try {
+    const url = new URL(href, 'https://x.invalid/');
+    const segs = url.pathname.split('/').filter(Boolean);
+    const last = decodeURIComponent(segs[segs.length - 1] ?? '').toLowerCase();
+    return last.length > 0 && last === t.toLowerCase();
+  } catch {
+    return false;
+  }
 }
 
 function trimWhitespaceRun(nodes: ChildNode[]): ChildNode[] {
@@ -455,40 +617,27 @@ export function extractTranslatableBlocks(
       return;
     }
 
-    // If the sole node in this run is a single non-opaque wrapper element (e.g. `<div><span>...</span></div>`
-    // or `<nav><a>Link</a></nav>`), descend into it so we avoid emitting redundant outer `<t0>` wrappers.
-    if (slice.length === 1 && slice[0]!.nodeType === Node.ELEMENT_NODE) {
-      const sole = slice[0] as HTMLElement;
-      if (
-        !shouldSkipElement(sole, readerFocusMode) &&
-        !isVisuallyHidden(sole) &&
-        !isOpaqueElementTag(sole) &&
-        sole.childNodes.length > 0 &&
-        !(skipMarked && sole.hasAttribute('data-cl-block-id'))
-      ) {
-        const innerHasBoundary = Array.from(sole.children).some((c) =>
-          isRunBoundaryElement(c as HTMLElement),
-        );
-        if (!innerHasBoundary && !sole.shadowRoot) {
-          flushInlineRun(sole, Array.from(sole.childNodes));
-          return;
-        }
-      }
-    }
-
     if (skipMarked && parent.hasAttribute('data-cl-block-id')) {
-      return;
+      // Allow additional independent runs in the same mixed container, but never re-extract
+      // nodes already owned by a rendered run (tracked via claimedNodes by the controller)
+      if (!claimedNodes) return;
     }
 
     const serialized = serializeNodesMarkup(parent, slice);
+    // Translatable prose must exist OUTSIDE opaque <cN/> slots (a lone <code>/<kbd>/icon run costs tokens for nothing)
+    const proseOutsideOpaque = serialized.markedText.replace(/<\/?[tc]\d+\/?>/g, ' ');
     if (
       serialized.plainText.length <= MAX_SINGLE_BLOCK_LENGTH &&
       !isNonTranslatableText(serialized.plainText) &&
+      !isNonTranslatableText(proseOutsideOpaque) &&
+      !isCodeLikeToken(serialized.plainText) &&
+      !isIdentifierLink(slice, serialized.plainText) &&
       !isAlreadyTargetLanguage(serialized.plainText, targetLang)
     ) {
-      const { tightLayout, cleanVisual, shouldUnclamp } = classifyBlockLayout(
+      const { tightLayout, cleanVisual, shouldUnclamp, unclampEl } = classifyBlockLayout(
         parent,
         serialized.plainText.length,
+        slice,
       );
       const id = `cl-${++blockCounter}`;
       results.push({
@@ -499,6 +648,7 @@ export function extractTranslatableBlocks(
         tightLayout,
         cleanVisual,
         shouldUnclamp,
+        unclampEl,
       });
     }
   }
@@ -519,13 +669,16 @@ export function extractTranslatableBlocks(
 
     const elChildren = Array.from(el.children) as HTMLElement[];
     const childNodes = Array.from(el.childNodes);
-    const { isFlexRow, isGrid } = isFlexOrGridLayout(el);
+    const { isFlex, isGrid } = isFlexOrGridLayout(el);
 
-    // Multi-element horizontal Flex or Grid container: each element child is an independent layout cell
-    if ((isFlexRow || isGrid) && elChildren.length > 1) {
+    // Flex / Grid container: every element child is a blockified, independent layout item/cell
+    // (regardless of count or direction). Direct text becomes anonymous items (swapped in place).
+    if (isFlex || isGrid) {
       let currentRun: ChildNode[] = [];
       for (const child of childNodes) {
         if (child.nodeType === Node.ELEMENT_NODE) {
+          const childEl = child as HTMLElement;
+          if (isHiddenInlineHelper(childEl) && !isRunBoundaryElement(childEl)) continue;
           flushInlineRun(el, currentRun);
           currentRun = [];
           traverse(child);
@@ -541,7 +694,7 @@ export function extractTranslatableBlocks(
 
     // Pure Inline Formatting Context (IFC): unify the entire element's inline content as 1 sentence/paragraph
     if (!hasBoundaryChild) {
-      if (skipMarked && el.hasAttribute('data-cl-block-id')) return;
+      if (skipMarked && el.hasAttribute('data-cl-block-id') && !claimedNodes) return;
       flushInlineRun(el, childNodes);
       return;
     }
@@ -573,6 +726,7 @@ export function extractTranslatableBlocks(
     flushInlineRun(el, currentRun);
   }
 
+  resetBoundaryCache();
   if (root instanceof HTMLElement) {
     traverse(root);
   } else {
@@ -693,9 +847,10 @@ export function extractSingleBlockFromTarget(
     return null;
   }
 
-  const { tightLayout, cleanVisual, shouldUnclamp } = classifyBlockLayout(
+  const { tightLayout, cleanVisual, shouldUnclamp, unclampEl } = classifyBlockLayout(
     candidateEl,
     serialized.plainText.length,
+    trimmedNodes,
   );
   const id = `cl-${++blockCounter}`;
   return {
@@ -706,6 +861,7 @@ export function extractSingleBlockFromTarget(
     tightLayout,
     cleanVisual,
     shouldUnclamp,
+    unclampEl,
   };
 }
 

@@ -788,14 +788,15 @@ export class PageTranslationController {
         this.unclaimBlockNodes(pending);
       }
     }
-    const pendingList = this.pendingByElement.get(block.element);
-    if (pendingList) {
-      const remaining = pendingList.filter((b) => this.pendingBlocks.has(b.id));
+    const pendingEntries = Array.from(this.pendingByElement.entries());
+    for (const [observed, list] of pendingEntries) {
+      if (!list.some((b) => b.element === block.element)) continue;
+      const remaining = list.filter((b) => this.pendingBlocks.has(b.id));
       if (remaining.length === 0) {
-        this.pendingByElement.delete(block.element);
-        this.intersectionObserver?.unobserve(block.element);
+        this.pendingByElement.delete(observed);
+        this.intersectionObserver?.unobserve(observed);
       } else {
-        this.pendingByElement.set(block.element, remaining);
+        this.pendingByElement.set(observed, remaining);
       }
     }
     this.viewportQueue = this.viewportQueue.filter((b) => {
@@ -997,17 +998,44 @@ export class PageTranslationController {
     for (const block of blocks) {
       this.claimBlockNodes(block);
       this.pendingBlocks.set(block.id, block);
-      const existingList = this.pendingByElement.get(block.element);
+      const target = this.resolveObserveTarget(block);
+      const existingList = this.pendingByElement.get(target);
       if (existingList) {
         existingList.push(block);
       } else {
-        this.pendingByElement.set(block.element, [block]);
-        this.intersectionObserver?.observe(block.element);
+        this.pendingByElement.set(target, [block]);
+        this.intersectionObserver?.observe(target);
       }
     }
 
     this.recountTotalBlocks();
     this.emitStatus();
+  }
+
+  /**
+   * IntersectionObserver never fires for box-less elements (`display: contents` wrappers, Shadow hosts
+   * without own boxes). Observe the first run element or nearest ancestor that actually renders a box.
+   */
+  private resolveObserveTarget(block: ExtractedBlock): HTMLElement {
+    const hasBox = (el: Element): boolean => {
+      try {
+        return el.getClientRects().length > 0;
+      } catch {
+        return true;
+      }
+    };
+    if (hasBox(block.element)) return block.element;
+    for (const n of block.nodes) {
+      if (n.nodeType === Node.ELEMENT_NODE && hasBox(n as Element)) return n as HTMLElement;
+    }
+    let cur: Node | null = block.element;
+    for (let depth = 0; cur && depth < 12; depth++) {
+      const parent: Node | null =
+        cur.parentNode instanceof ShadowRoot ? cur.parentNode.host : cur.parentNode;
+      if (parent instanceof HTMLElement && hasBox(parent)) return parent;
+      cur = parent;
+    }
+    return block.element;
   }
 
   private scheduleFlush(): void {

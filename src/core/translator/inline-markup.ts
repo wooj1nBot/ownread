@@ -254,19 +254,93 @@ function isOpaqueInlineElement(el: HTMLElement): boolean {
   );
 }
 
-function hasStyledOrInteractiveAttrs(el: HTMLElement): boolean {
-  if (
-    el.className ||
-    el.getAttribute('style') ||
-    el.getAttribute('title') ||
-    el.getAttribute('role') ||
-    el.hasAttribute('tabindex')
-  ) {
+const VISUAL_STYLE_PROPS = [
+  'fontWeight',
+  'fontStyle',
+  'color',
+  'backgroundColor',
+  'textDecorationLine',
+  'fontFamily',
+  'fontSize',
+  'verticalAlign',
+  'textTransform',
+] as const;
+
+function safeComputedStyle(el: Element): CSSStyleDeclaration | null {
+  if (typeof window === 'undefined' || !window.getComputedStyle) return null;
+  try {
+    return window.getComputedStyle(el);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when an element (typically `<span>`) renders visibly different from its parent (bold, color,
+ * background badge, font, etc.). Purely structural wrapper spans (React/Tailwind layout wrappers with
+ * classes but identical typography) return false so they stay transparent and LLMs receive fewer tags.
+ */
+function isVisuallyDistinctFromParent(el: HTMLElement): boolean {
+  if (el.getAttribute('style')) return true;
+  const parent = el.parentElement;
+  const cs = safeComputedStyle(el);
+  const ps = parent ? safeComputedStyle(parent) : null;
+  if (!cs || !ps) {
+    // Non-layout environments (unit tests): fall back to explicit class presence
+    return Boolean(el.className);
+  }
+  for (const prop of VISUAL_STYLE_PROPS) {
+    const a = String(cs[prop] ?? '');
+    const b = String(ps[prop] ?? '');
+    if (a === b) continue;
+    if (prop === 'backgroundColor' && (a === 'rgba(0, 0, 0, 0)' || a === 'transparent')) continue;
+    // Tiny subpixel font-size differences are layout noise, not emphasis
+    if (prop === 'fontSize' && Math.abs(Number.parseFloat(a) - Number.parseFloat(b)) < 0.5) continue;
     return true;
   }
-  for (const attr of Array.from(el.attributes)) {
-    if (attr.name.startsWith('data-') && !attr.name.startsWith('data-cl-')) return true;
-    if (attr.name.startsWith('aria-')) return true;
+  return false;
+}
+
+/** Shadow host whose shadow tree does NOT project light-DOM children (no `<slot>`). */
+export function rendersOwnShadowContent(el: HTMLElement): boolean {
+  const sr = el.shadowRoot;
+  if (!sr) return false;
+  try {
+    return !sr.querySelector('slot');
+  } catch {
+    return true;
+  }
+}
+
+function hasStyledOrInteractiveAttrs(el: HTMLElement): boolean {
+  if (el.getAttribute('title') || el.getAttribute('role') || el.hasAttribute('tabindex')) {
+    return true;
+  }
+  return isVisuallyDistinctFromParent(el);
+}
+
+/**
+ * Detects visually hidden helpers inside a run (`display:none` tooltips/popovers, `visibility:hidden`,
+ * screen-reader-only `.sr-only` clips) so they are neither sent to the LLM nor duplicated/revealed.
+ */
+export function isHiddenInlineHelper(el: HTMLElement): boolean {
+  if (el.hidden || el.getAttribute('aria-hidden') === 'true') return true;
+  if (el.hasAttribute('popover')) return true;
+  const cs = safeComputedStyle(el);
+  if (!cs) return false;
+  if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return true;
+  if (cs.position === 'absolute' || cs.position === 'fixed') {
+    const clip = cs.clip ?? '';
+    const clipPath = cs.clipPath ?? '';
+    if (/rect\(\s*0(px)?[ ,]+0(px)?[ ,]+0(px)?[ ,]+0(px)?\s*\)/.test(clip) || /inset\(\s*50%/.test(clipPath)) {
+      return true;
+    }
+    try {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 1 && r.height <= 1 && cs.overflow === 'hidden') return true;
+    } catch {
+      // ignore
+    }
   }
   return false;
 }
@@ -319,9 +393,22 @@ function coalesceSingleInlineChain(el: HTMLElement): HTMLElement {
   return cur;
 }
 
+const BILINGUAL_KEEP_ATTRS = new Set(['href', 'title', 'lang', 'dir', 'target', 'rel', 'datetime']);
+
+/**
+ * Strips site classes / inline styles / ARIA / data attributes from Bilingual clones so buttons, badges,
+ * counters and layout wrappers are never visually duplicated inside `<ownread-tr>`; keeps semantics
+ * (link href, emphasis tags) and lets typography inherit from the translation container.
+ */
+function sanitizeBilingualClone(el: HTMLElement): void {
+  for (const attr of Array.from(el.attributes)) {
+    if (!BILINGUAL_KEEP_ATTRS.has(attr.name)) el.removeAttribute(attr.name);
+  }
+}
+
 /**
  * Clones a coalesced wrapper chain shallowly (outermost -> innermost `contentHost`),
- * stripping `id` attributes, for clean Bilingual rendering inside `<ownread-tr>`.
+ * keeping only semantic tags/attributes, for clean Bilingual rendering inside `<ownread-tr>`.
  */
 function cloneInlineChainForBilingual(
   outerEl: HTMLElement,
@@ -339,7 +426,7 @@ function cloneInlineChainForBilingual(
   let prevClone: HTMLElement | null = null;
   for (const node of chain) {
     const shallow = node.cloneNode(false) as HTMLElement;
-    shallow.removeAttribute('id');
+    sanitizeBilingualClone(shallow);
     if (!outerClone) {
       outerClone = shallow;
     } else if (prevClone) {
@@ -389,7 +476,9 @@ export function serializeNodesMarkup(
     if (
       IGNORED_INLINE_TAGS.has(tag) ||
       el.hasAttribute('data-cl-translation') ||
-      el.hasAttribute('data-cl-root')
+      el.hasAttribute('data-cl-root') ||
+      tag === 'OWNREAD-TR' ||
+      tag === 'OWNREAD-DOT'
     ) {
       return '';
     }
@@ -399,7 +488,14 @@ export function serializeNodesMarkup(
       return '\n';
     }
 
-    if (isOpaqueInlineElement(el)) {
+    // Hidden tooltips / popovers / sr-only helpers: leave untouched, never send or reveal
+    if (isHiddenInlineHelper(el)) {
+      return '';
+    }
+
+    // Inline custom elements rendering their own Shadow DOM without <slot> (e.g. <faceplate-number> that
+    // prints from attributes): their light-DOM text is not what users see, so keep them verbatim.
+    if (isOpaqueInlineElement(el) || rendersOwnShadowContent(el)) {
       const idx = nextIdx++;
       const opaqueClone = el.cloneNode(true) as HTMLElement;
       stripDuplicateIds(opaqueClone);
@@ -428,9 +524,47 @@ export function serializeNodesMarkup(
       return `<t${idx}>${inner}</t${idx}>`;
     }
 
-    // Transparent unstyled text-only wrapper (e.g. bare <span>word</span>)
+    // Transparent unstyled wrapper (e.g. bare <span>word</span>, <font>, <bdi>, layout-only custom tags).
+    // If it wraps other live slots (<a>, <code>, icons), promote it to a slot so every live element keeps
+    // its exact parent during in-place Replace (otherwise reparenting validation must reject the run).
+    const reservedIdx = nextIdx++;
     touchedContainers.add(el);
-    return Array.from(el.childNodes).map(walk).join('');
+    const innerTransparent = Array.from(el.childNodes).map(walk).join('');
+    if (/<[tc]\d+/.test(innerTransparent) && innerTransparent.trim()) {
+      // Coalesce `<span><a>Title</a></span>` into ONE placeholder (live chain span -> a) instead of nesting
+      const single = innerTransparent.match(/^(\s*)<t(\d+)>([\s\S]*)<\/t\2>(\s*)$/);
+      if (single) {
+        const innerId = Number(single[2]);
+        const innerSlot = inlineSlots.get(innerId);
+        const meaningfulKids = Array.from(el.childNodes).filter(
+          (n) => !(n.nodeType === Node.TEXT_NODE && !(n.nodeValue ?? '').trim()),
+        );
+        if (
+          innerSlot &&
+          innerSlot.liveEl.parentNode === el &&
+          meaningfulKids.length === 1 &&
+          meaningfulKids[0] === innerSlot.liveEl
+        ) {
+          inlineSlots.delete(innerId);
+          inlineElements.delete(innerId);
+          const outerClone = el.cloneNode(false) as HTMLElement;
+          outerClone.removeAttribute('id');
+          inlineElements.set(reservedIdx, outerClone);
+          inlineSlots.set(reservedIdx, {
+            id: reservedIdx,
+            liveEl: el,
+            contentHost: innerSlot.contentHost,
+          });
+          return `${single[1]}<t${reservedIdx}>${single[3]}</t${reservedIdx}>${single[4]}`;
+        }
+      }
+      const shallowClone = el.cloneNode(false) as HTMLElement;
+      shallowClone.removeAttribute('id');
+      inlineElements.set(reservedIdx, shallowClone);
+      inlineSlots.set(reservedIdx, { id: reservedIdx, liveEl: el, contentHost: el });
+      return `<t${reservedIdx}>${innerTransparent}</t${reservedIdx}>`;
+    }
+    return innerTransparent;
   }
 
   function walkPlain(node: Node): string {
@@ -445,11 +579,15 @@ export function serializeNodesMarkup(
     if (
       IGNORED_INLINE_TAGS.has(tag) ||
       el.hasAttribute('data-cl-translation') ||
-      el.hasAttribute('data-cl-root')
+      el.hasAttribute('data-cl-root') ||
+      tag === 'OWNREAD-TR' ||
+      tag === 'OWNREAD-DOT' ||
+      isHiddenInlineHelper(el)
     ) {
       return '';
     }
     if (tag === 'BR') return ' ';
+    if (rendersOwnShadowContent(el)) return ' ';
     return Array.from(el.childNodes).map(walkPlain).join('');
   }
 
@@ -625,6 +763,7 @@ export function deserializeBlockMarkup(
           const template = serialized.inlineElements.get(item.id);
           if (template) {
             const clone = template.cloneNode(false) as HTMLElement;
+            sanitizeBilingualClone(clone);
             renderNodes(clone, item.children);
             target.appendChild(clone);
           } else {

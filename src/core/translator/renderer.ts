@@ -1,9 +1,5 @@
 import type { DisplayMode } from '../types';
-import {
-  getComputedDisplay,
-  isFlexOrGridLayout,
-  type ExtractedBlock,
-} from './dom-extractor';
+import { getComputedDisplay, type ExtractedBlock } from './dom-extractor';
 import {
   deserializeBlockMarkup,
   parseTranslatedAst,
@@ -154,13 +150,11 @@ export class LosslessPageRenderer {
     }
 
     const disp = getComputedDisplay(el);
-    const { isFlexRow, isGrid } = isFlexOrGridLayout(el);
     const isInline =
       disp === 'inline' ||
       disp === 'inline-block' ||
       disp === 'inline-flex' ||
-      isFlexRow ||
-      isGrid ||
+      disp === 'inline-grid' ||
       (!disp && (el.tagName.toUpperCase() === 'A' || el.tagName.toUpperCase() === 'SPAN'));
 
     this.records.set(block.id, {
@@ -223,10 +217,15 @@ export class LosslessPageRenderer {
     if (effectiveMode === 'replace') {
       const applied = this.applyReplaceInPlace(record, translatedMarkedText);
       if (!applied) {
-        // Safety invariant: if LLM dropped or inverted live tags, NEVER delete/orphan live DOM nodes;
-        // cleanly render a non-destructive <ownread-tr> instead.
+        // LLM dropped / inverted / hallucinated tags: never leave the original text behind in Replace
+        // mode. Keep every live element connected and pour the whole translation into the dominant
+        // text node instead (links/badges stay in place, just emptied).
         this.revertVisualMutation(record);
-        this.applyBilingual(record, translatedMarkedText, options);
+        const flattened = this.applyFlattenedReplace(record, translatedMarkedText);
+        if (!flattened) {
+          this.revertVisualMutation(record);
+          this.applyBilingual(record, translatedMarkedText, options);
+        }
       }
     } else {
       this.applyBilingual(record, translatedMarkedText, options);
@@ -362,6 +361,49 @@ export class LosslessPageRenderer {
     return true;
   }
 
+  /**
+   * Tag-agnostic Replace fallback: writes the full translated sentence into the longest original text
+   * node of the run and blanks the others, touching zero element nodes (React/Vue safe, lossless restore).
+   */
+  private applyFlattenedReplace(record: RenderedRecord, translatedMarkedText: string): boolean {
+    const { serialized } = record.block;
+    const cleanText = translatedMarkedText.replace(/<[^>]+>/g, '').replace(/\[\[\/?[tc]\d+\]\]/g, '');
+    if (!cleanText.trim()) return false;
+
+    if (serialized.hasBr) {
+      record.appliedInPlace = true;
+      this.applyPlainReplacePreservingBr(record, cleanText);
+      return true;
+    }
+
+    const liveTexts = Array.from(serialized.origTextValues.keys()).filter((t) => t.isConnected);
+    if (liveTexts.length === 0) return false;
+    let primary: Text | null = null;
+    let bestLen = -1;
+    for (const tn of liveTexts) {
+      const len = (serialized.origTextValues.get(tn) ?? '').trim().length;
+      if (len > bestLen) {
+        bestLen = len;
+        primary = tn;
+      }
+    }
+    if (!primary) return false;
+
+    record.appliedInPlace = true;
+    const singleLine = cleanText.replace(/\s+/g, ' ').trim();
+    for (const tn of liveTexts) {
+      if (tn === primary) {
+        const orig = serialized.origTextValues.get(tn) ?? '';
+        const lead = orig.match(/^\s*/)?.[0] ?? '';
+        const trail = orig.match(/\s*$/)?.[0] ?? '';
+        tn.nodeValue = `${lead}${singleLine}${trail}`;
+      } else {
+        tn.nodeValue = '';
+      }
+    }
+    return true;
+  }
+
   private applyPlainReplacePreservingBr(record: RenderedRecord, cleanText: string): void {
     const { serialized } = record.block;
     // Partition origTextValues into segments separated by <br> nodes
@@ -433,22 +475,39 @@ export class LosslessPageRenderer {
     }
 
     if (block.shouldUnclamp) {
-      block.element.setAttribute('data-cl-unclamp', 'true');
+      (block.unclampEl ?? block.element).setAttribute('data-cl-unclamp', 'true');
     }
 
     // Pure translated text + cloned inline links/styled spans/code ONLY — never duplicate <svg>/<img>!
-    const frag = deserializeBlockMarkup(translatedMarkedText, block.serialized, this.doc, {
+    // When the whole run is ONE live wrapper (`<h3><a class="title">…</a></h3>`), render inside that
+    // wrapper so the translation inherits its exact typography, color and link target.
+    let markup = translatedMarkedText;
+    let host: Node = block.element;
+    let insertAfter: Node | null = block.nodes[block.nodes.length - 1] ?? null;
+    const meaningful = block.nodes.filter(
+      (n) => !(n.nodeType === Node.TEXT_NODE && !(n.nodeValue ?? '').trim()),
+    );
+    const whole = translatedMarkedText.match(/^\s*<t(\d+)>([\s\S]*)<\/t\1>\s*$/);
+    if (whole && meaningful.length === 1) {
+      const slot = block.serialized.inlineSlots.get(Number(whole[1]));
+      if (slot && slot.liveEl === meaningful[0] && slot.contentHost.isConnected) {
+        markup = whole[2] ?? '';
+        host = slot.contentHost;
+        insertAfter = null;
+      }
+    }
+
+    const frag = deserializeBlockMarkup(markup, block.serialized, this.doc, {
       skipMedia: true,
     });
     translationEl.appendChild(frag);
 
     // Insert right after the run's last node (for mixed containers like `<li>Intro <ul>...</ul></li>`,
     // this places the translation cleanly right BEFORE the child `<ul>`!)
-    const lastNode = block.nodes[block.nodes.length - 1];
-    if (lastNode && lastNode.parentNode === block.element) {
-      block.element.insertBefore(translationEl, lastNode.nextSibling);
+    if (insertAfter && insertAfter.parentNode === host) {
+      host.insertBefore(translationEl, insertAfter.nextSibling);
     } else {
-      block.element.appendChild(translationEl);
+      host.appendChild(translationEl);
     }
 
     record.translationEl = translationEl;
@@ -460,7 +519,15 @@ export class LosslessPageRenderer {
       record.translationEl = null;
     }
     if (record.block.shouldUnclamp) {
-      record.block.element.removeAttribute('data-cl-unclamp');
+      const target = record.block.unclampEl ?? record.block.element;
+      // Another translated sibling run may still need the same ancestor unclamped
+      const stillNeeded = Array.from(this.records.values()).some(
+        (r) =>
+          r !== record &&
+          r.translationEl &&
+          (r.block.unclampEl ?? r.block.element) === target,
+      );
+      if (!stillNeeded) target.removeAttribute('data-cl-unclamp');
     }
     for (const node of record.insertedNodes) {
       if (node.parentNode) {

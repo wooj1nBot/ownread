@@ -75,7 +75,7 @@ describe('DOM Engine v2 — Nested Structure Preservation & Zero-Reparent Render
 
   it('preserves CSS direct-child combinators, styled <span class>, live <a> identity, and <br> line breaks', () => {
     document.body.innerHTML = `
-      <p id="p1" class="prose">Deploy <span class="badge bg-blue">release candidate</span> with <a href="/docs" class="cta">zero config</a>.</p>
+      <p id="p1" class="prose">Deploy <span class="badge bg-blue" style="font-weight: 600">release candidate</span> with <a href="/docs" class="cta">zero config</a>.</p>
       <p id="p2">First line here.<br>Second line here.</p>
     `;
     const origHtml = document.body.innerHTML;
