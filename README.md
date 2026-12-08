@@ -1,34 +1,40 @@
 # OwnRead
 
-**Read the web in your language with your own AI API credits — zero middleman servers, ~1s live streaming, hard monthly budget cap.**
+**Read the web in your language with your own AI API credits or local LLMs — zero middleman servers, ~1s live streaming, hard monthly budget cap.**
 
 > **Languages:** **English** · [한국어 (Korean)](./README.ko.md)
 
-OwnRead is an open-source Chrome/Chromium (Manifest V3) bilingual webpage translation extension designed for everyday AI subscribers (**Google AI Pro / Ultra**, **ChatGPT Pro / Business**, **Claude Max / Team**, or **Gemini Free Tier**) who want high-quality webpage translation without paying for yet another wrapper subscription.
+OwnRead is an open-source **Chrome / Chromium & Firefox (Manifest V3)** bilingual webpage translation extension designed for everyday AI subscribers (**Google AI Pro / Ultra**, **ChatGPT Pro / Business**, **Claude Max / Team**, **Gemini Free Tier**) and local LLM users (**Ollama**, **LM Studio**, **OpenRouter**, **Groq**, **DeepSeek**) who want fast, high-quality webpage translation without paying for yet another wrapper subscription.
 
-Your API key stays strictly inside `chrome.storage.local` and talks directly to the official Google, OpenAI, or Anthropic endpoints — no proxy server, no telemetry, no account required.
+Your API keys stay strictly inside `chrome.storage.local` and talk directly to your chosen official or local endpoint — no proxy server, no telemetry, no account required.
 
 ---
 
 ## Highlights
 
-- **1-Minute Setup Sheet:** Auto-detects key provider (`AIza...`, `sk-...`, `sk-ant-...`), links directly to official credit-claim & key pages, verifies connection with a single ping, and previews bilingual / replace layouts live.
-- **~1s First-Paragraph SSE Streaming:** Incrementally parses and renders each translated paragraph the instant it completes across **Google Gemini**, **OpenAI**, and **Anthropic Claude** (`~0.8–1.8s` to first paragraph).
+- **1-Minute Setup Sheet & Multi-Provider Switching:** Auto-detects key provider (`AIza...`, `sk-...`, `sk-ant-...`), links directly to official credit-claim & key pages, verifies connection with a single ping, and lets you switch providers or `Fast` / `Quality` tiers right from the Popup header.
+- **OpenAI-Compatible & Local LLM Support:** Connect **Ollama** (`http://localhost:11434/v1`), **LM Studio**, **OpenRouter**, **Groq**, **DeepSeek**, or any OpenAI-compatible server with 1-click presets, optional API key, and origin-scoped permissions. Local endpoints run at `$0` and never silently fail over to cloud APIs.
+- **~1s First-Paragraph SSE Streaming:** Incrementally parses and renders each translated paragraph the instant it completes across **Google Gemini**, **OpenAI**, **Anthropic Claude**, and compatible endpoints (`~0.8–1.8s` to first paragraph).
 - **Lossless XML DOM Engine & CSP Immunity:**
-  - Instant `0ms` switching between **Bilingual**, **Replace**, and **Original** (`Alt+T` / `Alt+Shift+T`).
+  - Instant `0ms` switching between **Bilingual**, **Replace**, and **Original** (`⌥T` / `⌥⇧T` on macOS, `Alt+T` / `Alt+Shift+T` on Windows/Linux).
   - Preserves `<a>` links, `<strong>`/`<em>` formatting, and `<code>` blocks via XSS-safe XML `<t0>`/`<c1/>` node cloning (never uses `innerHTML`).
-  - Uses `chrome.scripting.insertCSS` + Shadow DOM `adoptedStyleSheets` so layout and styling work cleanly even on strict-CSP sites like Reddit, GitHub, and X.
+  - Uses `chrome.scripting.insertCSS` + Shadow DOM `adoptedStyleSheets` so layout, dark mode, and styling work cleanly even on strict-CSP sites like Reddit, GitHub, and X.
+- **Interactive Reading & Writing Tools:**
+  - **Hover-to-Translate (`⌥` on macOS / `Ctrl` on Windows & Linux):** Hover any single paragraph and tap the trigger key to translate or restore just that block.
+  - **1-Click Page TL;DR Summary:** Condenses any article into a concise overview + key bullet takeaways in a draggable floating card (from Popup or Status Pill).
+  - **Selection Card with Hybrid AI TTS & 1-Click "Explain":** Listen to natural pronunciation powered by `gemini-3.8-flash-lite-tts` (CSP-exempt Web Audio API with automatic high-quality browser voice fallback) and get instant idiom/nuance breakdowns.
+  - **Input Box Translation (`Space ×3` + Undo):** Tap Space 3 times inside comment boxes, GitHub issues, or email editors (including CJK IME and Shadow DOM composers) to translate your draft in place with 1-click Undo.
+  - **Custom Glossary & Automatic Provider Fallback:** Pin exact terminology globally or per-domain (subdomain-aware, cache-deterministic), and automatically fail over to a backup cloud provider on 429/quota/network errors.
 - **Agentic Cost & Quality Optimizations (Empirically Verified):**
   - **Progressive Viewport Batching (`3 → 10`)** + **Read-Only Sliding 2-Sentence Context** eliminates batch-boundary tone drift without extra Scout API calls.
   - **Cache-Friendly Static System Prompts** unlock automatic Anthropic/OpenAI prompt caching across batches.
-  - **Zero-Cost Client QA Guard** strips hallucinated extra tags at `$0` / `0ms` and surgically retries only dropped required tags or stray foreign-script glitches.
-  - **In-Flight Deduplication** & **Reader Focus Mode** (skips `<nav>`, `<footer>`, `<aside>`) cut real-world browsing token spend by 25–40%.
-  - **Floating 1-Click "Polish":** Hovering any translated paragraph reveals an unobtrusive Shadow DOM pill outside the text flow to upgrade just that paragraph with the provider's flagship Quality model.
-- **Hard Budget Protection & Local Cache:**
+  - **Zero-Cost Client QA Guard** strips hallucinated extra tags at `$0` / `0ms` and surgically retries only dropped/inverted required tags or stray foreign-script glitches.
+  - **In-Flight Deduplication**, **Reader Focus Mode** (skips `<nav>`, `<footer>`, `<aside>`), and **Floating 1-Click "Polish"** (upgrades one paragraph with the flagship Quality model).
+- **Hard Budget Protection, OS Dark Mode & Local Cache:**
   - Real-time token/cost ledger with 80% warning & 100% hard stop (`BudgetGuard`).
-  - 2-tier Memory + IndexedDB cache (30-day TTL, model-aware cache keys — revisiting pages costs `$0`).
-- **Global First:** **6 full UI languages** (`English`, `한국어`, `日本語`, `简体中文`, `繁體中文`, `Español`) and **16 translation target languages** with automatic browser-locale detection.
-- **Least-Privilege MV3 Security:** Zero `<all_urls>` install warning (`activeTab`, `scripting`, `storage`, `contextMenus`, plus only the 3 official API hosts). Optional host permissions are requested only if you opt into global floating selection buttons or per-domain auto-translation.
+  - 2-tier Memory + IndexedDB cache (30-day TTL, model & glossary-aware cache keys — revisiting pages costs `$0`).
+  - Automatic Light / Dark appearance syncing with OS and page backgrounds across Popup, Options, Onboarding, and Shadow DOM overlays.
+- **Global First & Least-Privilege MV3 Security:** **6 full UI languages** (`English`, `한국어`, `日本語`, `简体中文`, `繁體中文`, `Español`), **16 translation target languages**, and zero `<all_urls>` install warning. Optional host permissions are requested only when you opt into global selection/hover/input features, per-domain auto-translation, or custom endpoints.
 
 ---
 
@@ -56,11 +62,11 @@ pnpm bench:r4       # Live Round 4 A/B/C suite (requires .env keys)
 ## Quick Install
 
 ### Option A: Load Pre-Built Extension from GitHub Releases
-1. Download the latest `ownread-*-chrome.zip` from the **[Releases](https://github.com/wooj1nBot/ownread/releases)** page and unzip it.
-2. Open `chrome://extensions` in Chrome, Brave, Arc, or Edge.
+1. Download the latest `ownread-*-chrome.zip` (or `ownread-*-firefox.zip`) from the **[Releases](https://github.com/wooj1nBot/ownread/releases)** page and unzip it.
+2. Open `chrome://extensions` in Chrome, Brave, Arc, or Edge (or `about:debugging` in Firefox).
 3. Enable **Developer mode** (top right).
 4. Click **Load unpacked** and select the extracted folder.
-5. Complete the 1-minute onboarding setup with your Gemini, OpenAI, or Anthropic API key.
+5. Complete the 1-minute onboarding setup with your Gemini, OpenAI, Anthropic, or local Ollama endpoint.
 
 ### Option B: Build from Source
 
@@ -77,15 +83,20 @@ Then open `chrome://extensions` → enable **Developer mode** → **Load unpacke
 
 ---
 
-## Development Scripts
+## Development & Verification Scripts
 
 ```bash
-pnpm dev           # WXT dev server with HMR
-pnpm typecheck     # Strict TypeScript check (tsc --noEmit)
-pnpm test          # Vitest unit test suite (35 tests, incl. 100% i18n coverage check)
-pnpm build         # Production Chrome MV3 build (.output/chrome-mv3)
-pnpm zip           # Package Chrome zip (.output/ownread-*-chrome.zip)
-pnpm zip:firefox   # Package Firefox zip
+pnpm dev             # WXT dev server with HMR (Chrome MV3)
+pnpm dev:firefox     # WXT dev server for Firefox MV3
+pnpm check           # Full verification gate (typecheck + lint + harness + unit & hook tests)
+pnpm typecheck       # Strict TypeScript check (tsc --noEmit)
+pnpm lint            # ESLint + custom OwnRead architectural/security/dark-mode rules
+pnpm harness:lint    # Agent harness & rule integrity check
+pnpm test            # Vitest unit test suite (incl. 100% 6-locale i18n parity check)
+pnpm build           # Production Chrome MV3 build (.output/chrome-mv3)
+pnpm build:firefox   # Production Firefox MV3 build (.output/firefox-mv3)
+pnpm zip             # Package Chrome MV3 zip (.output/ownread-*-chrome.zip)
+pnpm zip:firefox     # Package Firefox MV3 zip (.output/ownread-*-firefox.zip)
 ```
 
 ---
@@ -94,7 +105,7 @@ pnpm zip:firefox   # Package Firefox zip
 
 - **Zero backend servers, zero analytics, zero telemetry.**
 - API keys are stored exclusively in browser-local `chrome.storage.local`.
-- Only visible text blocks on pages where you explicitly trigger translation are sent directly to your selected official provider API.
+- Only visible text blocks on pages where you explicitly trigger an action are sent directly to your configured AI endpoint.
 - Read the full [Privacy Policy](./PRIVACY.md).
 
 ---

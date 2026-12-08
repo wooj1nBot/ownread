@@ -7,10 +7,10 @@ export default defineConfig({
   vite: () => ({
     plugins: [tailwindcss()],
   }),
-  manifest: {
+  manifest: ({ browser }) => ({
     name: '__MSG_extName__',
     description: '__MSG_extDescription__',
-    default_locale: 'ko',
+    default_locale: 'en',
     permissions: ['activeTab', 'scripting', 'storage', 'contextMenus'],
     host_permissions: [
       'https://generativelanguage.googleapis.com/*',
@@ -43,5 +43,18 @@ export default defineConfig({
     action: {
       default_title: '__MSG_extName__',
     },
-  },
+    ...(browser === 'firefox'
+      ? {
+          browser_specific_settings: {
+            gecko: {
+              id: 'ownread@wooj1nbot.github.io',
+              strict_min_version: '128.0',
+              data_collection_permissions: {
+                required: ['none'],
+              },
+            },
+          },
+        }
+      : {}),
+  }),
 });
